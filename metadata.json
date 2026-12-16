@@ -1,0 +1,6 @@
+{
+  "name": "Vivamus Attendance",
+  "description": "Smart Attendance. Better Workforce Management. Enterprise workforce attendance, shifts, leave, and payroll-ready reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,49 @@
+appId: com.vivamus.attendance
+productName: Vivamus Attendance
+copyright: Copyright © 2026 Vivamus
+directories:
+  output: release
+  buildResources: electron/assets
+extraMetadata:
+  main: electron-dist/main.mjs
+asar: true
+files:
+  - dist/**/*
+  - electron-dist/**/*
+  - electron/assets/**/*
+  - package.json
+  - node_modules/**/*
+  - "!public/downloads/**/*"
+  - "!**/*.map"
+  - "!node_modules/vite/**/*"
+  - "!node_modules/vitest/**/*"
+  - "!node_modules/drizzle-kit/**/*"
+  - "!node_modules/@esbuild/**/*"
+  - "!node_modules/rollup/**/*"
+  - "!node_modules/typescript/**/*"
+  - "!node_modules/tsx/**/*"
+  - "!node_modules/@types/**/*"
+  - "!node_modules/electron/**/*"
+  - "!node_modules/electron-builder/**/*"
+win:
+  icon: electron/assets/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Vivamus Attendance
+  artifactName: Vivamus-Attendance-Setup-${version}-x64.exe
+portable:
+  artifactName: Vivamus-Attendance-Portable-${version}-x64.exe
+publish:
+  provider: generic
+  url: https://updates.vivamus.example/attendance

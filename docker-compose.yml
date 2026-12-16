@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: vivamus-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vivamus_attendance
+      POSTGRES_USER: vivamus_app
+      POSTGRES_PASSWORD: ${SQL_PASSWORD:-change_me_in_production}
+    ports:
+      - "5432:5432"
+    volumes:
+      - vivamus_pg_data:/var/lib/postgresql/data
+
+  backend:
+    build: .
+    container_name: vivamus-attendance-server
+    restart: unless-stopped
+    depends_on:
+      - postgres
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SQL_HOST: postgres
+      SQL_USER: vivamus_app
+      SQL_PASSWORD: ${SQL_PASSWORD:-change_me_in_production}
+      SQL_DB_NAME: vivamus_attendance
+      SQL_ADMIN_USER: vivamus_app
+      SQL_ADMIN_PASSWORD: ${SQL_PASSWORD:-change_me_in_production}
+      SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
+    ports:
+      - "3000:3000"
+
+volumes:
+  vivamus_pg_data:
