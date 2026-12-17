@@ -26,12 +26,15 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAppStore, type PageId } from '../store/useAppStore';
 import { t } from '../lib/i18n';
 import { roleLabel, tr } from '../lib/formatters';
 import { logOutFirebase } from '../lib/firebase';
 import { apiFetch } from '../lib/api';
-import { clearSyncedFromQueue, getOfflineQueue } from '../lib/offlineQueue';
+import { isPageAllowedForRole } from '../lib/rbac';
+import { clearSyncedFromQueue, getOfflineQueue, markQueueItemsFailed } from '../lib/offlineQueue';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface NavGroup {
   labelEn: string;
@@ -114,6 +117,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const queryClient = useQueryClient();
   const dict = t(lang);
 
   useEffect(() => {
@@ -140,12 +144,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       const portalItems = queue.filter((q) => q.mode === 'PORTAL');
       const syncedIds: string[] = [];
       if (portalItems.length > 0) {
-        const res = await apiFetch<{ results: Array<{ clientTxId: string; status: string }> }>('/api/attendance/sync', {
+        const res = await apiFetch<{ results: Array<{ clientTxId: string; status: string; error?: string }> }>('/api/attendance/sync', {
           method: 'POST',
           body: JSON.stringify({ transactions: portalItems }),
         });
+        const failedMap: Record<string, string> = {};
         for (const r of res.results) {
-          if (r.status !== 'FAILED') syncedIds.push(r.clientTxId);
+          if (r.status !== 'FAILED') {
+            syncedIds.push(r.clientTxId);
+          } else {
+            failedMap[r.clientTxId] = r.error || 'Sync rejected by server';
+          }
+        }
+        if (Object.keys(failedMap).length > 0) {
+          markQueueItemsFailed(failedMap);
         }
       }
       const remaining = clearSyncedFromQueue(syncedIds);
@@ -159,10 +171,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleSignOut = async () => {
     try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore if already expired
+    }
+    try {
       await logOutFirebase();
     } catch {
       // ignore if session-only
     }
+    queryClient.clear();
     clearAuth();
   };
 
@@ -202,7 +220,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       <nav className="flex-1 overflow-y-auto px-3 py-4 flex flex-col gap-5">
         {NAV_GROUPS.map((group) => {
-          const visibleItems = group.items.filter((item) => item.roles.includes(role));
+          const visibleItems = group.items.filter(
+            (item) => item.roles.includes(role) && isPageAllowedForRole(role, item.id),
+          );
           if (visibleItems.length === 0) return null;
           return (
             <div key={group.labelEn}>
@@ -319,6 +339,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
               <span>{isOnline ? dict.common.online : dict.common.offline}</span>
             </div>
+
+            <PWAInstallButton />
 
             <button
               onClick={() => setCurrentPage('notifications')}

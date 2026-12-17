@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getDefaultPageForRole, resolveAuthorizedPage } from '../lib/rbac';
 
 export type PageId =
   | 'login'
@@ -112,7 +113,7 @@ export const useAppStore = create<AppState>((set) => ({
   company: null,
   settings: null,
   employee: null,
-  currentPage: 'dashboard',
+  currentPage: 'login',
   selectedEmployeeId: null,
   theme: savedTheme,
   lang: savedLang,
@@ -126,16 +127,37 @@ export const useAppStore = create<AppState>((set) => ({
       company,
       settings,
       employee,
-      currentPage:
-        user?.role === 'EMPLOYEE' && state.currentPage === 'dashboard'
-          ? 'self-service'
-          : state.currentPage,
+      selectedEmployeeId: user?.role === 'EMPLOYEE' ? user.employeeId : state.selectedEmployeeId,
+      currentPage: user
+        ? state.currentPage === 'login' || state.currentPage === 'setup'
+          ? getDefaultPageForRole(user.role)
+          : resolveAuthorizedPage(user.role, state.currentPage)
+        : 'login',
     })),
-  setCurrentPage: (currentPage) => set({ currentPage }),
+  setCurrentPage: (requestedPage) =>
+    set((state) => ({
+      currentPage: state.user ? resolveAuthorizedPage(state.user.role, requestedPage) : 'login',
+    })),
   openEmployeeProfile: (selectedEmployeeId) =>
-    set({ selectedEmployeeId, currentPage: 'employee-profile' }),
+    set((state) => {
+      if (!state.user) return { currentPage: 'login' as PageId };
+      const nextPage = resolveAuthorizedPage(state.user.role, 'employee-profile');
+      return {
+        selectedEmployeeId: nextPage === 'employee-profile' ? selectedEmployeeId : state.selectedEmployeeId,
+        currentPage: nextPage,
+      };
+    }),
   openEmployeeReport: (selectedEmployeeId) =>
-    set({ selectedEmployeeId, currentPage: 'employee-reports' }),
+    set((state) => {
+      if (!state.user) return { currentPage: 'login' as PageId };
+      const nextPage = resolveAuthorizedPage(state.user.role, 'employee-reports');
+      const scopedEmployeeId =
+        state.user.role === 'EMPLOYEE' ? state.user.employeeId : selectedEmployeeId;
+      return {
+        selectedEmployeeId: scopedEmployeeId,
+        currentPage: nextPage,
+      };
+    }),
   setTheme: (theme) => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('vivamus_theme', theme);
@@ -162,6 +184,7 @@ export const useAppStore = create<AppState>((set) => ({
       company: null,
       settings: null,
       employee: null,
+      selectedEmployeeId: null,
       currentPage: 'login',
     }),
 }));

@@ -2,6 +2,7 @@ export interface ShiftRule {
   id: number;
   name: string;
   nameAr?: string | null;
+  shiftType?: string; // FIXED | OVERNIGHT | FLEXIBLE
   startTime: string; // HH:mm
   endTime: string;   // HH:mm
   isOvernight: boolean;
@@ -162,15 +163,9 @@ export function calculateAttendanceMetrics(params: {
   const shiftStartUtc = zonedDateTimeToUtc(workDate, shift.startTime, timeZone);
   const endDateStr = shift.isOvernight ? addDaysToDateStr(workDate, 1) : workDate;
   const shiftEndUtc = zonedDateTimeToUtc(endDateStr, shift.endTime, timeZone);
+  const isFlexible = shift.shiftType === 'FLEXIBLE';
 
-  // 1. Late arrival calculation (with grace period & approved late-arrival permissions)
-  const rawArrivalDiffMin = Math.floor((checkInAt.getTime() - shiftStartUtc.getTime()) / 60000);
-  let lateMinutes = 0;
-  if (rawArrivalDiffMin > shift.graceMinutes) {
-    lateMinutes = rawArrivalDiffMin - shift.graceMinutes;
-  }
-
-  // Apply approved LATE_ARRIVAL or PERSONAL permissions covering start of shift
+  // Apply approved permissions covering start/end of shift
   let permissionWaivedLateMin = 0;
   let permissionWaivedEarlyMin = 0;
   for (const perm of approvedPermissions) {
@@ -181,7 +176,16 @@ export function calculateAttendanceMetrics(params: {
       permissionWaivedEarlyMin += perm.durationMinutes;
     }
   }
-  lateMinutes = Math.max(0, lateMinutes - permissionWaivedLateMin);
+
+  // 1. Late arrival calculation (skipped in FLEXIBLE mode where daily duration governs)
+  let lateMinutes = 0;
+  if (!isFlexible) {
+    const rawArrivalDiffMin = Math.floor((checkInAt.getTime() - shiftStartUtc.getTime()) / 60000);
+    if (rawArrivalDiffMin > shift.graceMinutes) {
+      lateMinutes = rawArrivalDiffMin - shift.graceMinutes;
+    }
+    lateMinutes = Math.max(0, lateMinutes - permissionWaivedLateMin);
+  }
 
   if (!checkOutAt) {
     return {
@@ -203,16 +207,22 @@ export function calculateAttendanceMetrics(params: {
   const appliedBreak = grossMinutes > 240 ? Math.min(shift.breakMinutes, grossMinutes - 60) : 0;
   const netWorkedMinutes = Math.max(0, grossMinutes - appliedBreak);
 
-  // 3. Early departure calculation
-  const rawEarlyMin = Math.floor((shiftEndUtc.getTime() - checkOutAt.getTime()) / 60000);
+  // 3. Early departure calculation (in FLEXIBLE mode, shortfall against expected daily minutes)
+  const rawEarlyMin = isFlexible
+    ? expectedNetMinutes - netWorkedMinutes
+    : Math.floor((shiftEndUtc.getTime() - checkOutAt.getTime()) / 60000);
   const earlyLeaveMinutes = rawEarlyMin > 0 ? Math.max(0, rawEarlyMin - permissionWaivedEarlyMin) : 0;
 
   // 4. Overtime calculation
   let overtimeMinutes = 0;
   if (shift.overtimeEnabled) {
-    const extraAfterEnd = Math.floor((checkOutAt.getTime() - shiftEndUtc.getTime()) / 60000);
     const excessNet = netWorkedMinutes - expectedNetMinutes;
-    const candidateOvertime = Math.min(Math.max(0, extraAfterEnd), Math.max(0, excessNet));
+    const candidateOvertime = isFlexible
+      ? Math.max(0, excessNet)
+      : Math.min(
+          Math.max(0, Math.floor((checkOutAt.getTime() - shiftEndUtc.getTime()) / 60000)),
+          Math.max(0, excessNet),
+        );
     if (candidateOvertime >= shift.overtimeStartAfterMinutes) {
       overtimeMinutes = candidateOvertime;
     }

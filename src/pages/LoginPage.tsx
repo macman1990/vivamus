@@ -19,6 +19,7 @@ import { t } from '../lib/i18n';
 import { tr } from '../lib/formatters';
 import { enqueueOfflinePunch } from '../lib/offlineQueue';
 import { StatusText, formatIsoTime } from '../components/StatusText';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 
 interface KioskLookupData {
   employee: {
@@ -42,7 +43,13 @@ interface KioskLookupData {
   } | null;
 }
 
-export function LoginPage({ onAuthenticated }: { onAuthenticated: () => void }) {
+export function LoginPage({
+  onAuthenticated,
+  googleSsoEnabled = false,
+}: {
+  onAuthenticated: () => void;
+  googleSsoEnabled?: boolean;
+}) {
   const { lang, setLang, theme, setTheme, setSessionToken, isOnline, setOfflineQueueCount } = useAppStore();
   const dict = t(lang);
 
@@ -254,6 +261,7 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: () => void }) 
             {dict.brand}
           </div>
           <div className="flex items-center gap-2 ms-auto">
+            <PWAInstallButton />
             <button
               onClick={() => setLang(lang === 'en' ? 'ar' : 'en')}
               className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -371,21 +379,33 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: () => void }) 
 
           {tab === 'admin' && (
             <div className="flex flex-col gap-4">
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={loading}
-                className="w-full py-2.5 px-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium flex items-center justify-center gap-2 transition-colors"
-              >
-                <KeyRound className="w-4 h-4 text-blue-600" />
-                <span>{tr(lang, 'Continue with Google SSO', 'تسجيل الدخول عبر Google SSO')}</span>
-              </button>
+              {googleSsoEnabled ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={loading}
+                    className="w-full py-2.5 px-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <KeyRound className="w-4 h-4 text-blue-600" />
+                    <span>{tr(lang, 'Continue with Google SSO', 'تسجيل الدخول عبر Google SSO')}</span>
+                  </button>
 
-              <div className="flex items-center gap-3 text-xs text-slate-400">
-                <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
-                <span>{tr(lang, 'or email & password', 'أو بالبريد الإلكتروني وكلمة المرور')}</span>
-                <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
-              </div>
+                  <div className="flex items-center gap-3 text-xs text-slate-400">
+                    <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                    <span>{tr(lang, 'or email & password', 'أو بالبريد الإلكتروني وكلمة المرور')}</span>
+                    <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                  </div>
+                </>
+              ) : (
+                <div className="p-2.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                  {tr(
+                    lang,
+                    'Google SSO is disabled by local deployment security policy. Sign in with your provisioned administrator email and password.',
+                    'الدخول عبر Google SSO معطّل وفقاً لسياسة الأمان المحلية. يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+                  )}
+                </div>
+              )}
 
               <form onSubmit={handleAdminLogin} className="flex flex-col gap-4">
                 <div>

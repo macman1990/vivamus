@@ -106,6 +106,15 @@ export function ShiftsPage() {
               <option value="FLEXIBLE">{shiftTypeLabel('FLEXIBLE', lang)}</option>
               <option value="CUSTOM">{shiftTypeLabel('CUSTOM', lang)}</option>
             </select>
+            {form.shiftType === 'FLEXIBLE' && (
+              <p className="text-[11px] text-blue-600 dark:text-blue-400 mt-1">
+                {tr(
+                  lang,
+                  'Flexible mode waives fixed arrival tardiness and evaluates total net working hours against Net Hrs.',
+                  'الوردية المرنة تُلغي غرامة التأخير الصباحي وتقيس الالتزام بناءً على إجمالي ساعات العمل المطلوبة يومياً.',
+                )}
+              </p>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>

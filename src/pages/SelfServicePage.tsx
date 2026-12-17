@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarDays, Clock, LogIn, LogOut } from 'lucide-react';
+import { CalendarDays, Clock, KeyRound, LogIn, LogOut, MapPin } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { t } from '../lib/i18n';
@@ -14,13 +14,18 @@ import {
 import { StatusText } from '../components/StatusText';
 
 export function SelfServicePage() {
-  const { user, company, lang, isOnline, setOfflineQueueCount, setCurrentPage } = useAppStore();
+  const { user, company, lang, isOnline, setOfflineQueueCount, setCurrentPage, setSessionToken, authMode } = useAppStore();
   const dict = t(lang);
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState('');
+  const [currentSecret, setCurrentSecret] = useState('');
+  const [newSecret, setNewSecret] = useState('');
+  const [confirmSecret, setConfirmSecret] = useState('');
+  const [credNotice, setCredNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const { data: liveData } = useQuery({
-    queryKey: ['self-live'],
+  const { data: liveData, error: liveError } = useQuery({
+    queryKey: ['self-live', user?.employeeId],
+    enabled: Boolean(user?.employeeId),
     queryFn: () =>
       apiFetch<{
         workDate: string;
@@ -69,9 +74,62 @@ export function SelfServicePage() {
       }>('/api/leaves'),
   });
 
+  const { data: geoStatus } = useQuery({
+    queryKey: ['geofence-status'],
+    queryFn: () =>
+      apiFetch<{ enabled: boolean; enforceStrict: boolean; radiusMeters: number }>(
+        '/api/attendance/geofence-status',
+      ),
+  });
+
+  const readBrowserCoords = async (): Promise<{
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+    warning?: string;
+  }> => {
+    if (!geoStatus?.enabled) return {};
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      return {
+        warning: tr(
+          lang,
+          'Geolocation is unavailable in this browser.',
+          'خدمة تحديد الموقع غير متاحة في هذا المتصفح.',
+        ),
+      };
+    }
+    return await new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) =>
+          resolve({
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracyMeters: Math.round(pos.coords.accuracy),
+          }),
+        (err) => {
+          const msg =
+            err.code === 1
+              ? tr(
+                  lang,
+                  'Location permission denied (on mobile/LAN, HTTPS is required by browsers).',
+                  'تم رفض إذن الموقع الجغرافي (يتطلب المتصفح رابط HTTPS على الشبكة المحلية).',
+                )
+              : tr(lang, 'Could not determine GPS position.', 'تعذر تحديد الموقع الجغرافي حالياً.');
+          resolve({ warning: msg });
+        },
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 },
+      );
+    });
+  };
+
   const punchMutation = useMutation({
     mutationFn: async (action: 'CHECK_IN' | 'CHECK_OUT') => {
       const txId = `portal-${user?.employeeId}-${Date.now()}`;
+      const gps = await readBrowserCoords();
+      if (gps.warning && geoStatus?.enforceStrict && isOnline) {
+        throw new Error(gps.warning);
+      }
+
       if (!isOnline) {
         const q = enqueueOfflinePunch({
           clientTxId: txId,
@@ -79,28 +137,106 @@ export function SelfServicePage() {
           action,
           timestampIso: new Date().toISOString(),
           mode: 'PORTAL',
+          latitude: gps.latitude,
+          longitude: gps.longitude,
+          accuracyMeters: gps.accuracyMeters,
         });
         setOfflineQueueCount(q.length);
-        return { offlineQueued: true };
+        return { offlineQueued: true, gpsWarning: gps.warning };
       }
-      return apiFetch(action === 'CHECK_IN' ? '/api/attendance/check-in' : '/api/attendance/check-out', {
+      return apiFetch<{
+        geofence?: { status: string; distanceMeters: number | null };
+      }>(action === 'CHECK_IN' ? '/api/attendance/check-in' : '/api/attendance/check-out', {
         method: 'POST',
-        body: JSON.stringify({ clientTxId: txId }),
+        body: JSON.stringify({
+          clientTxId: txId,
+          latitude: gps.latitude,
+          longitude: gps.longitude,
+          accuracyMeters: gps.accuracyMeters,
+        }),
       });
     },
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['self-live'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      setNotice(
-        (res as { offlineQueued?: boolean }).offlineQueued
-          ? tr(lang, 'Saved offline. Will sync automatically when online.', 'تم الحفظ محلياً وسيتم المزامنة تلقائياً عند توفر الاتصال.')
-          : tr(lang, 'Attendance timestamp recorded.', 'تم تسجيل وقت الحضور بنجاح.'),
-      );
+      const typed = res as {
+        offlineQueued?: boolean;
+        gpsWarning?: string;
+        geofence?: { status: string; distanceMeters: number | null };
+      };
+      if (typed.offlineQueued) {
+        setNotice(
+          tr(
+            lang,
+            'Saved offline. Will sync automatically when online.',
+            'تم الحفظ محلياً وسيتم المزامنة تلقائياً عند توفر الاتصال.',
+          ),
+        );
+      } else if (typed.geofence?.status === 'OUT_OF_RANGE') {
+        setNotice(
+          tr(
+            lang,
+            `Attendance recorded with geofence warning (${typed.geofence.distanceMeters}m from office).`,
+            `تم التسجيل مع تنبيه النطاق الجغرافي (${typed.geofence.distanceMeters} متر عن المقر).`,
+          ),
+        );
+      } else {
+        setNotice(tr(lang, 'Attendance timestamp recorded.', 'تم تسجيل وقت الحضور بنجاح.'));
+      }
     },
     onError: (err) => setNotice(err instanceof Error ? err.message : tr(lang, 'Unable to record attendance', 'تعذر تسجيل الحضور')),
   });
 
-  const myRow = liveData?.rows.find((r) => r.employeeId === user?.employeeId) ?? liveData?.rows[0];
+  const changeCredMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ ok: boolean; token?: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentSecret, newSecret }),
+      }),
+    onSuccess: (res) => {
+      if (res.token && authMode !== 'firebase') {
+        setSessionToken(res.token, 'session');
+      }
+      setCurrentSecret('');
+      setNewSecret('');
+      setConfirmSecret('');
+      setCredNotice({
+        type: 'ok',
+        text: tr(
+          lang,
+          user?.role === 'EMPLOYEE'
+            ? 'PIN updated successfully. Use your new PIN for future logins and kiosk punches.'
+            : 'Password updated successfully across active sessions.',
+          user?.role === 'EMPLOYEE'
+            ? 'تم تحديث الرمز السري بنجاح. استخدم الرمز الجديد لتسجيل الدخول وجهاز الحضور.'
+            : 'تم تحديث كلمة المرور بنجاح.',
+        ),
+      });
+    },
+    onError: (err) => {
+      setCredNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tr(lang, 'Failed to update credentials', 'تعذر تحديث كلمة المرور'),
+      });
+    },
+  });
+
+  const handleChangeCredentials = (e: React.FormEvent) => {
+    e.preventDefault();
+    setCredNotice(null);
+    if (newSecret !== confirmSecret) {
+      setCredNotice({
+        type: 'err',
+        text: tr(lang, 'New PIN / password confirmation does not match.', 'تأكيد كلمة المرور أو الرمز السري غير متطابق.'),
+      });
+      return;
+    }
+    changeCredMutation.mutate();
+  };
+
+  const myRow = user?.employeeId
+    ? liveData?.rows.find((r) => r.employeeId === user.employeeId) ?? null
+    : null;
   const myStats = monthlyData?.employees[0];
   const myBalances = (leaveData?.balances ?? []).filter((b) => b.employeeId === user?.employeeId);
   const compDisplay = lang === 'ar' ? (company?.nameAr || company?.name) : company?.name;
@@ -108,6 +244,12 @@ export function SelfServicePage() {
 
   return (
     <div className="space-y-6">
+      {liveError && (
+        <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+          {liveError instanceof Error ? liveError.message : tr(lang, 'Unable to load attendance data', 'تعذر تحميل بيانات الحضور')}
+        </div>
+      )}
+
       {/* Personal Punch Panel */}
       <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div className="space-y-1.5">
@@ -117,10 +259,21 @@ export function SelfServicePage() {
           <h2 className="text-2xl font-semibold">
             {lang === 'ar' ? `مرحباً، ${user?.displayName}` : `Welcome, ${user?.displayName}`}
           </h2>
-          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-3">
+          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center flex-wrap gap-3">
             <span>{shiftDisplay}</span>
             <span>·</span>
             <StatusText status={myRow?.status ?? 'ABSENT'} />
+            {geoStatus?.enabled && (
+              <>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
+                  <MapPin className="w-3.5 h-3.5" />
+                  {geoStatus.enforceStrict
+                    ? tr(lang, `GPS Required (${geoStatus.radiusMeters}m)`, `موقع GPS مطلوب (${geoStatus.radiusMeters}م)`)
+                    : tr(lang, `GPS Monitored (${geoStatus.radiusMeters}m)`, `تحقق GPS (${geoStatus.radiusMeters}م)`)}
+                </span>
+              </>
+            )}
           </div>
           {notice && <div className="text-xs text-blue-600 dark:text-blue-400 pt-1">{notice}</div>}
         </div>
@@ -241,6 +394,80 @@ export function SelfServicePage() {
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Self-Service Security: Change PIN / Password */}
+      <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+          <h3 className="text-sm font-semibold">
+            {user?.role === 'EMPLOYEE'
+              ? tr(lang, 'Change Personal PIN', 'تغيير الرمز السري الشخصي (PIN)')
+              : tr(lang, 'Change Account Password', 'تغيير كلمة المرور')}
+          </h3>
+        </div>
+        {credNotice && (
+          <div
+            className={`p-3 rounded-lg border text-xs ${
+              credNotice.type === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+                : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            {credNotice.text}
+          </div>
+        )}
+        <form onSubmit={handleChangeCredentials} className="grid sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              {user?.role === 'EMPLOYEE' ? tr(lang, 'Current PIN', 'الرمز الحالي') : tr(lang, 'Current Password', 'كلمة المرور الحالية')}
+            </label>
+            <input
+              type="password"
+              required
+              dir="ltr"
+              value={currentSecret}
+              onChange={(e) => setCurrentSecret(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              {user?.role === 'EMPLOYEE' ? tr(lang, 'New PIN (4+ chars)', 'الرمز الجديد (4 خانات فأكثر)') : tr(lang, 'New Password (6+ chars)', 'كلمة المرور الجديدة')}
+            </label>
+            <input
+              type="password"
+              required
+              minLength={user?.role === 'EMPLOYEE' ? 4 : 6}
+              dir="ltr"
+              value={newSecret}
+              onChange={(e) => setNewSecret(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs font-mono"
+            />
+          </div>
+          <div className="flex items-end gap-2">
+            <div className="flex-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                {tr(lang, 'Confirm New', 'تأكيد الجديد')}
+              </label>
+              <input
+                type="password"
+                required
+                dir="ltr"
+                value={confirmSecret}
+                onChange={(e) => setConfirmSecret(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs font-mono"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={changeCredMutation.isPending}
+              className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-blue-600 text-white text-xs font-medium whitespace-nowrap hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50"
+            >
+              {changeCredMutation.isPending ? dict.common.loading : tr(lang, 'Update', 'تحديث')}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

@@ -201,6 +201,7 @@ describe('Vivamus Attendance — Standalone SQLite E2E Flow', () => {
         pin: '5678',
         action: 'CHECK_IN',
         timestampIso: punchInTs,
+        isOfflineSync: true,
       }),
     });
     expect(checkIn.status).toBe(200);
@@ -213,6 +214,7 @@ describe('Vivamus Attendance — Standalone SQLite E2E Flow', () => {
         pin: '5678',
         action: 'CHECK_IN',
         timestampIso: punchInTs,
+        isOfflineSync: true,
       }),
     });
     expect(dupCheckIn.status).toBe(409);
@@ -224,6 +226,7 @@ describe('Vivamus Attendance — Standalone SQLite E2E Flow', () => {
         pin: '5678',
         action: 'CHECK_OUT',
         timestampIso: '2026-04-05T15:30:00.000Z', // 17:30 Cairo
+        isOfflineSync: true,
       }),
     });
     expect(checkOut.status).toBe(200);

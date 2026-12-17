@@ -6,6 +6,20 @@
 
 $ErrorActionPreference = "Stop"
 
+# Route temporary build/cache directories onto project drive (e.g. D:\) to prevent C: disk exhaustion
+$projectRoot = (Get-Location).Path
+$driveRoot = [System.IO.Path]::GetPathRoot($projectRoot)
+if ($driveRoot -and $driveRoot.TrimEnd('\').ToUpper() -ne "C:") {
+  $buildTmp = Join-Path $driveRoot "vivamus-build-tmp"
+  $electronCache = Join-Path $driveRoot "vivamus-electron-cache"
+  New-Item -ItemType Directory -Force -Path $buildTmp, $electronCache | Out-Null
+  $env:TEMP = $buildTmp
+  $env:TMP = $buildTmp
+  $env:ELECTRON_CACHE = $electronCache
+  $env:ELECTRON_BUILDER_CACHE = $electronCache
+  Write-Host "==> Using $buildTmp for TEMP/TMP and $electronCache for Electron cache" -ForegroundColor Gray
+}
+
 function Invoke-Step {
   param(
     [Parameter(Mandatory = $true)][string]$Label,

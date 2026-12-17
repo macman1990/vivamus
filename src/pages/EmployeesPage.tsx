@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import ExcelJS from 'exceljs';
-import { Archive, Download, Plus, Search, Upload, X } from 'lucide-react';
+import { Archive, ChevronLeft, ChevronRight, Download, Plus, RotateCcw, Search, Upload, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { t } from '../lib/i18n';
@@ -40,6 +40,8 @@ export function EmployeesPage() {
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [page, setPage] = useState(1);
+  const pageSize = 25;
   const [showModal, setShowModal] = useState(false);
   const [editingEmp, setEditingEmp] = useState<EmployeeRow | null>(null);
   const [formError, setFormError] = useState('');
@@ -62,8 +64,20 @@ export function EmployeesPage() {
   });
 
   const { data: empData, isLoading } = useQuery({
-    queryKey: ['employees'],
-    queryFn: () => apiFetch<{ employees: EmployeeRow[] }>('/api/employees'),
+    queryKey: ['employees', page, search, deptFilter, statusFilter],
+    queryFn: () => {
+      const qs = new URLSearchParams({
+        page: String(page),
+        limit: String(pageSize),
+        search,
+        departmentId: deptFilter,
+        status: statusFilter,
+      });
+      return apiFetch<{
+        employees: EmployeeRow[];
+        pagination?: { page: number; limit: number; total: number; totalPages: number };
+      }>(`/api/employees?${qs.toString()}`);
+    },
   });
 
   const { data: deptData } = useQuery({
@@ -119,20 +133,23 @@ export function EmployeesPage() {
     },
   });
 
+  const reactivateMutation = useMutation({
+    mutationFn: (id: number) => apiFetch(`/api/employees/${id}/reactivate`, { method: 'POST' }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['employees'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+  });
+
   const canManage = user?.role === 'SUPER_ADMIN' || user?.role === 'HR_MANAGER';
 
-  const employeesList = (empData?.employees ?? []).filter((e) => {
-    const q = search.toLowerCase();
-    const matchSearch =
-      !q ||
-      e.fullName.toLowerCase().includes(q) ||
-      (e.fullNameAr || '').toLowerCase().includes(q) ||
-      e.employeeCode.toLowerCase().includes(q) ||
-      (e.email || '').toLowerCase().includes(q);
-    const matchDept = deptFilter === 'ALL' || String(e.departmentId) === deptFilter;
-    const matchStatus = statusFilter === 'ALL' || e.status === statusFilter;
-    return matchSearch && matchDept && matchStatus;
-  });
+  const employeesList = empData?.employees ?? [];
+  const pagination = empData?.pagination ?? {
+    page,
+    limit: pageSize,
+    total: employeesList.length,
+    totalPages: 1,
+  };
 
   const handleExportExcel = async () => {
     const wb = new ExcelJS.Workbook();
@@ -171,32 +188,77 @@ export function EmployeesPage() {
     URL.revokeObjectURL(url);
   };
 
-  const handleImportExcel = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const wb = new ExcelJS.Workbook();
-      const buffer = await file.arrayBuffer();
-      await wb.xlsx.load(buffer);
-      const ws = wb.worksheets[0];
-      if (!ws) return;
       const rows: Array<Record<string, string>> = [];
-      ws.eachRow((row, rowNumber) => {
-        if (rowNumber === 1) return;
-        const employeeCode = String(row.getCell(1).value ?? '').trim();
-        const fullName = String(row.getCell(2).value ?? '').trim();
-        if (employeeCode && fullName) {
-          rows.push({
-            employeeCode,
-            fullName,
-            fullNameAr: String(row.getCell(3).value ?? '').trim(),
-            department: String(row.getCell(4).value ?? '').trim(),
-            hireDate: String(row.getCell(7).value ?? '').trim().slice(0, 10),
-            email: String(row.getCell(9).value ?? '').trim(),
-            phone: String(row.getCell(10).value ?? '').trim(),
-          });
+      if (file.name.toLowerCase().endsWith('.csv')) {
+        const text = await file.text();
+        const parseCsvLine = (line: string): string[] => {
+          const cells: string[] = [];
+          let current = '';
+          let inQuotes = false;
+          for (let i = 0; i < line.length; i++) {
+            const ch = line[i]!;
+            if (ch === '"') {
+              if (inQuotes && line[i + 1] === '"') {
+                current += '"';
+                i++;
+              } else {
+                inQuotes = !inQuotes;
+              }
+            } else if (ch === ',' && !inQuotes) {
+              cells.push(current.trim());
+              current = '';
+            } else {
+              current += ch;
+            }
+          }
+          cells.push(current.trim());
+          return cells;
+        };
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        for (let idx = 1; idx < lines.length; idx++) {
+          const cols = parseCsvLine(lines[idx]!);
+          const employeeCode = (cols[0] || '').trim();
+          const fullName = (cols[1] || '').trim();
+          if (employeeCode && fullName) {
+            rows.push({
+              employeeCode,
+              fullName,
+              fullNameAr: (cols[2] || '').trim(),
+              department: (cols[3] || '').trim(),
+              hireDate: (cols[4] || '').trim().slice(0, 10),
+              email: (cols[5] || '').trim(),
+              phone: (cols[6] || '').trim(),
+            });
+          }
         }
-      });
+      } else {
+        const wb = new ExcelJS.Workbook();
+        const buffer = await file.arrayBuffer();
+        await wb.xlsx.load(buffer);
+        const ws = wb.worksheets[0];
+        if (!ws) return;
+        ws.eachRow((row, rowNumber) => {
+          if (rowNumber === 1) return;
+          const employeeCode = String(row.getCell(1).value ?? '').trim();
+          const fullName = String(row.getCell(2).value ?? '').trim();
+          if (employeeCode && fullName) {
+            rows.push({
+              employeeCode,
+              fullName,
+              fullNameAr: String(row.getCell(3).value ?? '').trim(),
+              department: String(row.getCell(4).value ?? '').trim(),
+              hireDate: String(row.getCell(7).value ?? '').trim().slice(0, 10),
+              email: String(row.getCell(9).value ?? '').trim(),
+              phone: String(row.getCell(10).value ?? '').trim(),
+            });
+          }
+        });
+      }
+
       const res = await apiFetch<{ imported: number; skipped: number }>('/api/employees/import', {
         method: 'POST',
         body: JSON.stringify({ employees: rows }),
@@ -208,7 +270,7 @@ export function EmployeesPage() {
       );
       queryClient.invalidateQueries({ queryKey: ['employees'] });
     } catch (err) {
-      setImportNotice(err instanceof Error ? err.message : tr(lang, 'Excel import failed', 'فشل استيراد ملف إكسل'));
+      setImportNotice(err instanceof Error ? err.message : tr(lang, 'Import failed', 'فشل استيراد الملف'));
     } finally {
       e.target.value = '';
     }
@@ -222,14 +284,14 @@ export function EmployeesPage() {
             <Search className="w-4 h-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" />
             <input
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
               placeholder={dict.common.search}
               className="w-full ps-9 pe-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm"
             />
           </div>
           <select
             value={deptFilter}
-            onChange={(e) => setDeptFilter(e.target.value)}
+            onChange={(e) => { setDeptFilter(e.target.value); setPage(1); }}
             className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm"
           >
             <option value="ALL">{dict.common.allDepartments}</option>
@@ -241,7 +303,7 @@ export function EmployeesPage() {
           </select>
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
             className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm"
           >
             <option value="ALL">{dict.common.allStatuses}</option>
@@ -266,8 +328,8 @@ export function EmployeesPage() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".xlsx"
-                onChange={handleImportExcel}
+                accept=".xlsx,.csv"
+                onChange={handleImportFile}
                 className="hidden"
               />
               <button
@@ -275,7 +337,7 @@ export function EmployeesPage() {
                 className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>{tr(lang, 'Import Excel', 'استيراد إكسل')}</span>
+                <span>{tr(lang, 'Import Excel / CSV', 'استيراد Excel / CSV')}</span>
               </button>
               <button
                 onClick={() => {
@@ -395,7 +457,7 @@ export function EmployeesPage() {
                           >
                             {dict.common.edit}
                           </button>
-                          {emp.status !== 'TERMINATED' && (
+                          {emp.status !== 'TERMINATED' ? (
                             <button
                               onClick={() => archiveMutation.mutate(emp.id)}
                               className="inline-flex items-center gap-1 text-xs text-rose-600 dark:text-rose-400 hover:underline"
@@ -403,6 +465,15 @@ export function EmployeesPage() {
                             >
                               <Archive className="w-3 h-3" />
                               <span>{tr(lang, 'Archive', 'أرشفة')}</span>
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => reactivateMutation.mutate(emp.id)}
+                              className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 hover:underline"
+                              title={tr(lang, 'Reactivate archived employee', 'إعادة تفعيل الموظف')}
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{tr(lang, 'Reactivate', 'إعادة تفعيل')}</span>
                             </button>
                           )}
                         </div>
@@ -414,6 +485,31 @@ export function EmployeesPage() {
             </tbody>
           </table>
         </div>
+        {pagination.totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
+            <span className="font-mono">
+              {tr(lang, `Page ${pagination.page} of ${pagination.totalPages} (${pagination.total} total)`, `صفحة ${pagination.page} من ${pagination.totalPages} (${pagination.total})`)}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={pagination.page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={pagination.page >= pagination.totalPages}
+                onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {showModal && (

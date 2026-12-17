@@ -1,9 +1,10 @@
 import { auth } from './firebase';
 import { useAppStore } from '../store/useAppStore';
 
-export async function apiFetch<T = unknown>(url: string, init: RequestInit = {}): Promise<T> {
+export async function getAuthHeaders(extra?: HeadersInit): Promise<Headers> {
   const state = useAppStore.getState();
-  const headers = new Headers(init.headers);
+  const headers = new Headers(extra);
+  headers.set('X-Requested-With', 'VivamusApp');
 
   if (state.authMode === 'session' && state.sessionToken) {
     headers.set('Authorization', `Bearer ${state.sessionToken}`);
@@ -17,12 +18,21 @@ export async function apiFetch<T = unknown>(url: string, init: RequestInit = {})
       headers.set('Authorization', `Bearer ${state.sessionToken}`);
     }
   }
+  return headers;
+}
+
+export async function apiFetch<T = unknown>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = await getAuthHeaders(init.headers);
 
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
   const text = await res.text();
   let data: unknown = {};
   try {
@@ -32,6 +42,9 @@ export async function apiFetch<T = unknown>(url: string, init: RequestInit = {})
   }
 
   if (!res.ok) {
+    if (res.status === 401) {
+      useAppStore.getState().clearAuth();
+    }
     const errMsg = (data as { error?: string })?.error || `Request failed (${res.status})`;
     throw new Error(errMsg);
   }
@@ -41,10 +54,15 @@ export async function apiFetch<T = unknown>(url: string, init: RequestInit = {})
 
 export async function publicFetch<T = unknown>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'VivamusApp');
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
   const text = await res.text();
   let data: unknown = {};
   try {

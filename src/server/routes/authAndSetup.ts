@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db, isSqliteMode } from '../../db/index.ts';
+import { db, isSqliteMode, runInDbTransaction } from '../../db/index.ts';
 import {
   attendanceEvents,
   attendanceRecords,
@@ -15,8 +15,26 @@ import {
   shifts,
   users,
 } from '../../db/tables.ts';
-import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
-import { hashSecret, signSessionToken, verifySecret } from '../security.ts';
+import {
+  authenticateRequest,
+  isGoogleSsoEnabled,
+  requireAuth,
+  type AuthRequest,
+} from '../../middleware/auth.ts';
+import {
+  clearSessionCookie,
+  hashSecret,
+  setSessionCookie,
+  signSessionToken,
+  verifySecret,
+} from '../security.ts';
+import { revokeSessionToken, revokeUserSessions } from '../sessionStore.ts';
+import {
+  clearAuthTargetFailures,
+  createIpRateLimiter,
+  isAuthTargetThrottled,
+  recordAuthTargetFailure,
+} from '../rateLimit.ts';
 import {
   calculateAttendanceMetrics,
   getZonedDateParts,
@@ -25,21 +43,56 @@ import {
 } from '../attendanceEngine.ts';
 import { ensureDefaultLeaveTypes, seedVivamusDemoData } from '../demoSeeder.ts';
 import { createNotification, recordAudit } from '../audit.ts';
+import { getBackupStatusSummary } from '../backupService.ts';
 import { generateStandaloneLicenseKey, getOrCreateInstallationDeviceId } from '../licensing.ts';
+import { evaluateGeofence, getGeofencePolicy } from '../geofence.ts';
 
 export const authAndSetupRouter = Router();
+
+const loginIpLimiter = createIpRateLimiter({ keyPrefix: 'login', maxRequests: 30, windowMs: 5 * 60 * 1000 });
+const kioskIpLimiter = createIpRateLimiter({ keyPrefix: 'kiosk', maxRequests: 45, windowMs: 5 * 60 * 1000 });
+
+let setupInitMutex: Promise<unknown> = Promise.resolve();
+
+function runSerializedSetup<T>(fn: () => Promise<T>): Promise<T> {
+  const next = setupInitMutex.then(fn, fn);
+  setupInitMutex = next.catch(() => undefined);
+  return next;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const msg = (err as { message?: string; code?: string; errcode?: number }).message ?? '';
+  const code = (err as { code?: string }).code ?? '';
+  return (
+    code === '23505' ||
+    code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    msg.includes('UNIQUE constraint failed') ||
+    msg.includes('duplicate key value')
+  );
+}
 
 authAndSetupRouter.get('/health', async (_req, res) => {
   try {
     await db.select({ id: companies.id }).from(companies).limit(1);
+    const backup = getBackupStatusSummary();
     res.json({
       status: 'ok',
       database: 'connected',
       databaseEngine: isSqliteMode ? 'sqlite' : 'postgresql',
+      httpsEnabled: Boolean(process.env['HTTPS_CERT_PATH'] && process.env['HTTPS_KEY_PATH']),
+      lanPublicUrl: process.env['LAN_PUBLIC_URL'] || null,
+      uptimeSeconds: Math.round(process.uptime()),
+      backupSummary: {
+        totalBackups: backup.totalBackups,
+        latestBackupAt: backup.latestBackup?.createdAt ?? null,
+        latestIntegrityOk: backup.latestBackup?.integrityOk ?? null,
+        lastAutoBackupError: backup.lastAutoBackupError,
+      },
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
-    console.error('Health check failed:', err);
+    console.error('Health check failed:', err instanceof Error ? err.message : 'db error');
     res.status(503).json({ status: 'degraded', database: 'disconnected' });
   }
 });
@@ -49,22 +102,24 @@ authAndSetupRouter.get('/setup/status', async (_req, res) => {
     const companyList = await db
       .select({
         id: companies.id,
-        name: companies.name,
-        nameAr: companies.nameAr,
-        slug: companies.slug,
-        timezone: companies.timezone,
         setupCompleted: companies.setupCompleted,
       })
       .from(companies);
 
-    const anyCompleted = companyList.some((c) => c.setupCompleted);
+    const adminList = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.role, 'SUPER_ADMIN'))
+      .limit(1);
+
+    const anyCompleted = companyList.some((c) => c.setupCompleted) || adminList.length > 0;
     res.json({
       needsSetup: !anyCompleted,
       databaseEngine: isSqliteMode ? 'sqlite' : 'postgresql',
-      companies: companyList,
+      googleSsoEnabled: isGoogleSsoEnabled(),
     });
   } catch (err) {
-    console.error('Setup status error:', err);
+    console.error('Setup status error:', err instanceof Error ? err.message : 'error');
     res.status(500).json({ error: 'Unable to check system setup status' });
   }
 });
@@ -82,7 +137,7 @@ const initializeSchema = z.object({
   defaultBreakMinutes: z.number().int().min(0).max(180).default(60),
   adminName: z.string().min(2).max(120),
   adminEmail: z.string().email(),
-  adminPassword: z.string().min(6).max(100).optional(),
+  adminPassword: z.string().min(6).max(100),
   departmentName: z.string().min(2).max(100),
   departmentNameAr: z.string().max(100).optional(),
   departmentCode: z.string().min(2).max(20).default('GEN'),
@@ -101,167 +156,210 @@ authAndSetupRouter.post('/setup/initialize', async (req, res) => {
       return;
     }
 
-    const existingCompanies = await db.select().from(companies).limit(1);
-    // If setup already ran, require an authenticated SUPER_ADMIN header to create another tenant
-    if (existingCompanies.length > 0 && existingCompanies[0]?.setupCompleted) {
-      const authHeader = req.headers.authorization;
-      if (!authHeader?.startsWith('Bearer ')) {
-        res.status(403).json({ error: 'System is already initialized. Sign in as Super Admin to add another company.' });
-        return;
+    const result = await runSerializedSetup(async () => {
+      const existingCompanies = await db
+        .select({ id: companies.id, setupCompleted: companies.setupCompleted })
+        .from(companies)
+        .limit(1);
+
+      const existingAdmins = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.role, 'SUPER_ADMIN'))
+        .limit(1);
+
+      const alreadyInitialized = existingCompanies.length > 0 || existingAdmins.length > 0;
+      let actorAdminId: number | null = null;
+      let actorAdminName = parsed.data.adminName;
+
+      if (alreadyInitialized) {
+        const authResult = await authenticateRequest(req);
+        if (!authResult.ok) {
+          return {
+            status: authResult.status,
+            body: { error: authResult.error },
+          };
+        }
+        if (authResult.auth.role !== 'SUPER_ADMIN') {
+          await recordAudit({
+            companyId: authResult.auth.companyId,
+            actorUserId: authResult.auth.userId,
+            actorName: authResult.auth.displayName,
+            action: 'SETUP_INITIALIZE_DENIED',
+            entityType: 'company',
+            entityId: 'setup',
+            reason: `Role ${authResult.auth.role} attempted company setup initialization`,
+            ipAddress: req.ip,
+          });
+          return {
+            status: 403,
+            body: { error: 'Forbidden: Only an authenticated Super Admin can initialize another company.' },
+          };
+        }
+        actorAdminId = authResult.auth.userId;
+        actorAdminName = authResult.auth.displayName;
       }
-    }
 
-    const d = parsed.data;
-    const baseSlug = d.companyName
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || 'vivamus';
-    const slug = `${baseSlug}-${Date.now().toString(36)}`;
+      const d = parsed.data;
+      const normalizedAdminEmail = d.adminEmail.trim().toLowerCase();
 
-    const [company] = await db
-      .insert(companies)
-      .values({
-        name: d.companyName,
-        nameAr: d.companyNameAr || d.companyName,
-        slug,
-        email: d.companyEmail || d.adminEmail,
-        phone: d.companyPhone || null,
-        address: d.companyAddress || null,
-        timezone: d.timezone,
-        subscriptionTier: 'ENTERPRISE',
-        licenseStatus: 'ACTIVE',
-        setupCompleted: true,
-        isDemoData: d.loadDemoData,
-      })
-      .returning();
+      // Prevent escalating an existing non-SUPER_ADMIN account or overwriting an existing user during setup
+      const existingEmailUser = await db
+        .select({ id: users.id, role: users.role })
+        .from(users)
+        .where(eq(users.email, normalizedAdminEmail))
+        .limit(1);
 
-    if (!company) {
-      res.status(500).json({ error: 'Failed to create company' });
-      return;
-    }
+      if (existingEmailUser[0]) {
+        return {
+          status: 409,
+          body: { error: 'An account with this administrator email already exists' },
+        };
+      }
 
-    const deviceId = await getOrCreateInstallationDeviceId();
-    const standaloneKey = generateStandaloneLicenseKey(company.id, deviceId);
-    await db
-      .update(companies)
-      .set({ licenseKey: standaloneKey, licenseStatus: 'ACTIVE' })
-      .where(eq(companies.id, company.id));
+      const baseSlug =
+        d.companyName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'vivamus';
+      const slug = `${baseSlug}-${Date.now().toString(36)}`;
 
-    await db.insert(companySettings).values({
-      companyId: company.id,
-      workingDays: d.workingDays,
-      standardDailyHours: d.standardDailyHours.toFixed(2),
-      defaultGraceMinutes: d.defaultGraceMinutes,
-      defaultBreakMinutes: d.defaultBreakMinutes,
-    });
+      const createdData = await runInDbTransaction(async () => {
+        const [company] = await db
+          .insert(companies)
+          .values({
+            name: d.companyName,
+            nameAr: d.companyNameAr || d.companyName,
+            slug,
+            email: d.companyEmail || normalizedAdminEmail,
+            phone: d.companyPhone || null,
+            address: d.companyAddress || null,
+            timezone: d.timezone,
+            subscriptionTier: 'ENTERPRISE',
+            licenseStatus: 'ACTIVE',
+            setupCompleted: true,
+            isDemoData: d.loadDemoData,
+          })
+          .returning();
 
-    await ensureDefaultLeaveTypes(company.id);
+        if (!company) {
+          throw new Error('COMPANY_INSERT_FAILED');
+        }
 
-    const [dept] = await db
-      .insert(departments)
-      .values({
-        companyId: company.id,
-        name: d.departmentName,
-        nameAr: d.departmentNameAr || d.departmentName,
-        code: d.departmentCode.toUpperCase(),
-        isDemo: false,
-      })
-      .returning();
+        const deviceId = await getOrCreateInstallationDeviceId();
+        const standaloneKey = generateStandaloneLicenseKey(company.id, deviceId);
+        await db
+          .update(companies)
+          .set({ licenseKey: standaloneKey, licenseStatus: 'ACTIVE' })
+          .where(eq(companies.id, company.id));
 
-    const isOvernight = d.shiftEndTime <= d.shiftStartTime;
-    await db.insert(shifts).values({
-      companyId: company.id,
-      name: d.shiftName,
-      nameAr: d.shiftNameAr || d.shiftName,
-      shiftType: 'FIXED',
-      startTime: d.shiftStartTime,
-      endTime: d.shiftEndTime,
-      isOvernight,
-      breakMinutes: d.defaultBreakMinutes,
-      graceMinutes: d.defaultGraceMinutes,
-      expectedHours: d.standardDailyHours.toFixed(2),
-      applicableDays: d.workingDays,
-      color: '#2563EB',
-      isDemo: false,
-    });
-
-    // Upsert Super Admin user
-    const existingUsers = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, d.adminEmail.toLowerCase()))
-      .limit(1);
-
-    let adminUser = existingUsers[0];
-    if (adminUser) {
-      const [updated] = await db
-        .update(users)
-        .set({
+        await db.insert(companySettings).values({
           companyId: company.id,
-          displayName: d.adminName,
-          role: 'SUPER_ADMIN',
-          passwordHash: d.adminPassword ? hashSecret(d.adminPassword) : adminUser.passwordHash,
-          isActive: true,
-        })
-        .where(eq(users.id, adminUser.id))
-        .returning();
-      adminUser = updated;
-    } else {
-      const [inserted] = await db
-        .insert(users)
-        .values({
-          uid: `admin:${company.id}:${Date.now()}`,
-          companyId: company.id,
-          email: d.adminEmail.toLowerCase(),
-          displayName: d.adminName,
-          role: 'SUPER_ADMIN',
-          passwordHash: d.adminPassword ? hashSecret(d.adminPassword) : null,
-          isActive: true,
-        })
-        .returning();
-      adminUser = inserted;
-    }
+          workingDays: d.workingDays,
+          standardDailyHours: d.standardDailyHours.toFixed(2),
+          defaultGraceMinutes: d.defaultGraceMinutes,
+          defaultBreakMinutes: d.defaultBreakMinutes,
+        });
 
-    if (d.loadDemoData && adminUser) {
-      await seedVivamusDemoData(company.id, adminUser.id, d.timezone);
-    }
+        await ensureDefaultLeaveTypes(company.id);
 
-    await recordAudit({
-      companyId: company.id,
-      actorUserId: adminUser?.id ?? null,
-      actorName: d.adminName,
-      action: 'COMPANY_INITIALIZED',
-      entityType: 'company',
-      entityId: company.id,
-      newValues: { name: company.name, timezone: company.timezone, department: dept?.name },
-      ipAddress: req.ip,
-    });
-
-    const token = adminUser
-      ? signSessionToken({
-          userId: adminUser.id,
-          uid: adminUser.uid,
-          companyId: company.id,
-          role: adminUser.role,
-          employeeId: adminUser.employeeId,
-        })
-      : null;
-
-    res.status(201).json({
-      company,
-      token,
-      user: adminUser
-        ? {
-            id: adminUser.id,
-            email: adminUser.email,
-            displayName: adminUser.displayName,
-            role: adminUser.role,
+        const [dept] = await db
+          .insert(departments)
+          .values({
             companyId: company.id,
-          }
-        : null,
+            name: d.departmentName,
+            nameAr: d.departmentNameAr || d.departmentName,
+            code: d.departmentCode.toUpperCase(),
+            isDemo: false,
+          })
+          .returning();
+
+        const isOvernight = d.shiftEndTime <= d.shiftStartTime;
+        await db.insert(shifts).values({
+          companyId: company.id,
+          name: d.shiftName,
+          nameAr: d.shiftNameAr || d.shiftName,
+          shiftType: 'FIXED',
+          startTime: d.shiftStartTime,
+          endTime: d.shiftEndTime,
+          isOvernight,
+          breakMinutes: d.defaultBreakMinutes,
+          graceMinutes: d.defaultGraceMinutes,
+          expectedHours: d.standardDailyHours.toFixed(2),
+          applicableDays: d.workingDays,
+          color: '#2563EB',
+          isDemo: false,
+        });
+
+        const [adminUser] = await db
+          .insert(users)
+          .values({
+            uid: `admin:${company.id}:${Date.now()}`,
+            companyId: company.id,
+            email: normalizedAdminEmail,
+            displayName: d.adminName,
+            role: 'SUPER_ADMIN',
+            passwordHash: hashSecret(d.adminPassword),
+            isActive: true,
+          })
+          .returning();
+
+        return { company, dept, adminUser };
+      });
+
+      const { company, dept, adminUser } = createdData;
+
+      if (d.loadDemoData && adminUser) {
+        await seedVivamusDemoData(company.id, adminUser.id, d.timezone);
+      }
+
+      await recordAudit({
+        companyId: company.id,
+        actorUserId: actorAdminId ?? adminUser?.id ?? null,
+        actorName: actorAdminName,
+        action: 'COMPANY_INITIALIZED',
+        entityType: 'company',
+        entityId: company.id,
+        newValues: { name: company.name, timezone: company.timezone, department: dept?.name },
+        ipAddress: req.ip,
+      });
+
+      const token = adminUser
+        ? signSessionToken({
+            userId: adminUser.id,
+            uid: adminUser.uid,
+            companyId: company.id,
+            role: adminUser.role,
+            employeeId: adminUser.employeeId,
+          })
+        : null;
+
+      return {
+        status: 201,
+        token,
+        body: {
+          company,
+          token,
+          user: adminUser
+            ? {
+                id: adminUser.id,
+                email: adminUser.email,
+                displayName: adminUser.displayName,
+                role: adminUser.role,
+                companyId: company.id,
+              }
+            : null,
+        },
+      };
     });
+
+    if ('token' in result && result.token && result.status === 201) {
+      setSessionCookie(req, res, result.token);
+    }
+
+    res.status(result.status).json(result.body);
   } catch (err) {
-    console.error('Setup initialization error:', err);
+    console.error('Setup initialization error:', err instanceof Error ? err.message : 'failed');
     res.status(500).json({ error: 'Setup initialization failed' });
   }
 });
@@ -274,7 +372,7 @@ const loginSchema = z.object({
   secret: z.string().min(3).max(120),
 });
 
-authAndSetupRouter.post('/auth/login', async (req, res) => {
+authAndSetupRouter.post('/auth/login', loginIpLimiter, async (req, res) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -290,46 +388,96 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
         return;
       }
 
-      const empQuery = companyId
-        ? and(eq(employees.companyId, companyId), eq(employees.employeeCode, employeeCode.trim().toUpperCase()))
-        : eq(employees.employeeCode, employeeCode.trim().toUpperCase());
+      const normalizedCode = employeeCode.trim().toUpperCase();
+      const throttle = isAuthTargetThrottled(req, 'login_emp', normalizedCode);
+      if (throttle.throttled) {
+        res.setHeader('Retry-After', String(throttle.retryAfterSec));
+        res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
+        return;
+      }
 
-      const empRows = await db.select().from(employees).where(empQuery).limit(1);
-      const emp = empRows[0];
+      const empQuery = companyId
+        ? and(eq(employees.companyId, companyId), eq(employees.employeeCode, normalizedCode))
+        : eq(employees.employeeCode, normalizedCode);
+
+      const empMatches = await db.select().from(employees).where(empQuery).limit(2);
+
+      if (empMatches.length > 1) {
+        await recordAudit({
+          companyId: null,
+          actorUserId: null,
+          actorName: normalizedCode,
+          action: 'LOGIN_FAILED_AMBIGUOUS_CODE',
+          entityType: 'auth',
+          entityId: normalizedCode,
+          ipAddress: req.ip,
+        });
+        res.status(400).json({ error: 'Company context is required for this Employee ID' });
+        return;
+      }
+
+      const emp = empMatches[0];
       if (!emp) {
+        recordAuthTargetFailure(req, 'login_emp', normalizedCode);
+        await recordAudit({
+          companyId: companyId ?? null,
+          actorUserId: null,
+          actorName: normalizedCode,
+          action: 'LOGIN_FAILED',
+          entityType: 'auth',
+          entityId: normalizedCode,
+          newValues: { mode: 'employee_pin' },
+          ipAddress: req.ip,
+        });
         res.status(401).json({ error: 'Invalid Employee ID or PIN' });
         return;
       }
 
-      if (emp.status === 'TERMINATED' || emp.status === 'SUSPENDED') {
-        res.status(403).json({ error: 'Employee account is inactive or suspended' });
-        return;
-      }
-
-      // Check linked user lockout
-      let userRows = await db.select().from(users).where(eq(users.employeeId, emp.id)).limit(1);
+      const userRows = await db
+        .select()
+        .from(users)
+        .where(and(eq(users.employeeId, emp.id), eq(users.companyId, emp.companyId)))
+        .limit(1);
       let userRow = userRows[0];
 
       if (userRow?.lockedUntil && userRow.lockedUntil > new Date()) {
-        res.status(429).json({ error: 'Account temporarily locked due to repeated failed attempts. Try again later.' });
+        recordAuthTargetFailure(req, 'login_emp', normalizedCode);
+        res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
         return;
       }
 
       const pinOk = verifySecret(secret, emp.pinHash);
       if (!pinOk) {
+        recordAuthTargetFailure(req, 'login_emp', normalizedCode);
         if (userRow) {
           const attempts = userRow.failedLoginAttempts + 1;
-          const lockedUntil = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
+          const lockedUntil = attempts >= 8 ? new Date(Date.now() + 15 * 60 * 1000) : null;
           await db
             .update(users)
             .set({ failedLoginAttempts: attempts, lockedUntil })
             .where(eq(users.id, userRow.id));
         }
+        await recordAudit({
+          companyId: emp.companyId,
+          actorUserId: userRow?.id ?? null,
+          actorName: emp.employeeCode,
+          action: 'LOGIN_FAILED',
+          entityType: 'auth',
+          entityId: emp.id,
+          newValues: { mode: 'employee_pin' },
+          ipAddress: req.ip,
+        });
         res.status(401).json({ error: 'Invalid Employee ID or PIN' });
         return;
       }
 
+      if (emp.status !== 'ACTIVE' && emp.status !== 'ON_LEAVE') {
+        res.status(403).json({ error: 'Employee account is inactive or suspended' });
+        return;
+      }
+
       if (!userRow) {
+        // Provision standard EMPLOYEE portal account only when an active employee exists and PIN verified
         const [created] = await db
           .insert(users)
           .values({
@@ -338,6 +486,7 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
             email: emp.email || `${emp.employeeCode.toLowerCase()}@employee.local`,
             displayName: emp.fullName,
             role: 'EMPLOYEE',
+            passwordHash: emp.pinHash,
             employeeId: emp.id,
             avatarUrl: emp.avatarUrl,
             isActive: true,
@@ -351,10 +500,12 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
           .where(eq(users.id, userRow.id));
       }
 
-      if (!userRow || !userRow.isActive) {
-        res.status(403).json({ error: 'User account is disabled' });
+      if (!userRow || !userRow.isActive || !userRow.companyId || !userRow.employeeId) {
+        res.status(403).json({ error: 'User account is disabled or incomplete' });
         return;
       }
+
+      clearAuthTargetFailures(req, 'login_emp', normalizedCode);
 
       const token = signSessionToken({
         userId: userRow.id,
@@ -362,6 +513,19 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
         companyId: userRow.companyId,
         role: userRow.role,
         employeeId: emp.id,
+      });
+
+      setSessionCookie(req, res, token);
+
+      await recordAudit({
+        companyId: userRow.companyId,
+        actorUserId: userRow.id,
+        actorName: userRow.displayName,
+        action: 'LOGIN_SUCCESS',
+        entityType: 'auth',
+        entityId: userRow.id,
+        newValues: { mode: 'employee_pin', role: userRow.role },
+        ipAddress: req.ip,
       });
 
       res.json({
@@ -385,37 +549,99 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
       return;
     }
 
-    const userRows = await db
+    const normalizedEmail = email.trim().toLowerCase();
+    const throttle = isAuthTargetThrottled(req, 'login_email', normalizedEmail);
+    if (throttle.throttled) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSec));
+      res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
+      return;
+    }
+
+    const userMatches = await db
       .select()
       .from(users)
-      .where(eq(users.email, email.trim().toLowerCase()))
-      .limit(1);
-    const userRow = userRows[0];
+      .where(eq(users.email, normalizedEmail))
+      .limit(2);
 
+    if (userMatches.length > 1) {
+      recordAuthTargetFailure(req, 'login_email', normalizedEmail);
+      await recordAudit({
+        companyId: null,
+        actorUserId: null,
+        actorName: normalizedEmail,
+        action: 'LOGIN_FAILED_AMBIGUOUS_EMAIL',
+        entityType: 'auth',
+        entityId: normalizedEmail,
+        ipAddress: req.ip,
+      });
+      res.status(401).json({ error: 'Invalid email or password' });
+      return;
+    }
+
+    const userRow = userMatches[0];
     if (!userRow || !userRow.passwordHash) {
+      recordAuthTargetFailure(req, 'login_email', normalizedEmail);
+      await recordAudit({
+        companyId: userRow?.companyId ?? null,
+        actorUserId: userRow?.id ?? null,
+        actorName: normalizedEmail,
+        action: 'LOGIN_FAILED',
+        entityType: 'auth',
+        entityId: normalizedEmail,
+        newValues: { mode: 'email_password' },
+        ipAddress: req.ip,
+      });
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
 
     if (userRow.lockedUntil && userRow.lockedUntil > new Date()) {
+      recordAuthTargetFailure(req, 'login_email', normalizedEmail);
       res.status(429).json({ error: 'Account temporarily locked. Please try again later.' });
       return;
     }
 
     if (!verifySecret(secret, userRow.passwordHash)) {
+      recordAuthTargetFailure(req, 'login_email', normalizedEmail);
       const attempts = userRow.failedLoginAttempts + 1;
       const lockedUntil = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
       await db
         .update(users)
         .set({ failedLoginAttempts: attempts, lockedUntil })
         .where(eq(users.id, userRow.id));
+      await recordAudit({
+        companyId: userRow.companyId,
+        actorUserId: userRow.id,
+        actorName: userRow.email,
+        action: 'LOGIN_FAILED',
+        entityType: 'auth',
+        entityId: userRow.id,
+        newValues: { mode: 'email_password' },
+        ipAddress: req.ip,
+      });
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
 
-    if (!userRow.isActive) {
-      res.status(403).json({ error: 'Account is disabled' });
+    if (!userRow.isActive || !userRow.companyId) {
+      res.status(403).json({ error: 'Account is disabled or missing company assignment' });
       return;
+    }
+
+    if (userRow.role === 'EMPLOYEE') {
+      if (!userRow.employeeId) {
+        res.status(403).json({ error: 'Employee account is missing employee profile association' });
+        return;
+      }
+      const [emp] = await db
+        .select({ id: employees.id, status: employees.status })
+        .from(employees)
+        .where(and(eq(employees.id, userRow.employeeId), eq(employees.companyId, userRow.companyId)))
+        .limit(1);
+      if (!emp || emp.status === 'TERMINATED' || emp.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'Employee profile is inactive or suspended' });
+        return;
+      }
     }
 
     await db
@@ -423,12 +649,27 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
       .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
       .where(eq(users.id, userRow.id));
 
+    clearAuthTargetFailures(req, 'login_email', normalizedEmail);
+
     const token = signSessionToken({
       userId: userRow.id,
       uid: userRow.uid,
       companyId: userRow.companyId,
       role: userRow.role,
       employeeId: userRow.employeeId,
+    });
+
+    setSessionCookie(req, res, token);
+
+    await recordAudit({
+      companyId: userRow.companyId,
+      actorUserId: userRow.id,
+      actorName: userRow.displayName,
+      action: 'LOGIN_SUCCESS',
+      entityType: 'auth',
+      entityId: userRow.id,
+      newValues: { mode: 'email_password', role: userRow.role },
+      ipAddress: req.ip,
     });
 
     res.json({
@@ -444,49 +685,55 @@ authAndSetupRouter.post('/auth/login', async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Login error:', err);
+    console.error('Login error:', err instanceof Error ? err.message : 'failed');
     res.status(500).json({ error: 'Authentication failed' });
+  }
+});
+
+authAndSetupRouter.post('/auth/logout', async (req, res) => {
+  try {
+    const authResult = await authenticateRequest(req);
+    if (authResult.ok && authResult.auth.tokenJti && authResult.auth.tokenExp) {
+      await revokeSessionToken(authResult.auth.tokenJti, authResult.auth.tokenExp);
+      await recordAudit({
+        companyId: authResult.auth.companyId,
+        actorUserId: authResult.auth.userId,
+        actorName: authResult.auth.displayName,
+        action: 'SESSION_LOGOUT',
+        entityType: 'auth',
+        entityId: authResult.auth.userId,
+        ipAddress: req.ip,
+      });
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  } catch {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   }
 });
 
 authAndSetupRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
   try {
     const authCtx = req.auth!;
-    let company = null;
-    let settings = null;
-    let employee = null;
-
-    if (authCtx.companyId) {
-      const [comp] = await db.select().from(companies).where(eq(companies.id, authCtx.companyId)).limit(1);
-      company = comp ?? null;
-      const [sett] = await db
-        .select()
-        .from(companySettings)
-        .where(eq(companySettings.companyId, authCtx.companyId))
-        .limit(1);
-      settings = sett ?? null;
-    } else {
-      // If Firebase admin just signed in and there's an existing company, attach to first company if no other SUPER_ADMIN owns it
-      const existing = await db.select().from(companies).limit(1);
-      if (existing[0]) {
-        const [updated] = await db
-          .update(users)
-          .set({ companyId: existing[0].id })
-          .where(eq(users.id, authCtx.userId))
-          .returning();
-        if (updated) {
-          authCtx.companyId = updated.companyId;
-          company = existing[0];
-          const [sett] = await db
-            .select()
-            .from(companySettings)
-            .where(eq(companySettings.companyId, existing[0].id))
-            .limit(1);
-          settings = sett ?? null;
-        }
-      }
+    if (!authCtx.companyId) {
+      res.status(403).json({ error: 'Forbidden: Account has no valid company association' });
+      return;
     }
 
+    const [company] = await db.select().from(companies).where(eq(companies.id, authCtx.companyId)).limit(1);
+    if (!company) {
+      res.status(403).json({ error: 'Forbidden: Assigned company does not exist' });
+      return;
+    }
+
+    const [settings] = await db
+      .select()
+      .from(companySettings)
+      .where(eq(companySettings.companyId, authCtx.companyId))
+      .limit(1);
+
+    let employee = null;
     if (authCtx.employeeId) {
       const [emp] = await db
         .select({
@@ -501,20 +748,128 @@ authAndSetupRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) =>
           hireDate: employees.hireDate,
         })
         .from(employees)
-        .where(eq(employees.id, authCtx.employeeId))
+        .where(and(eq(employees.id, authCtx.employeeId), eq(employees.companyId, authCtx.companyId)))
         .limit(1);
       employee = emp ?? null;
     }
 
     res.json({
-      user: authCtx,
+      user: {
+        userId: authCtx.userId,
+        uid: authCtx.uid,
+        email: authCtx.email,
+        displayName: authCtx.displayName,
+        role: authCtx.role,
+        companyId: authCtx.companyId,
+        employeeId: authCtx.employeeId,
+        supervisorDepartmentId: authCtx.supervisorDepartmentId,
+      },
       company,
-      settings,
+      settings: settings ?? null,
       employee,
     });
   } catch (err) {
-    console.error('Auth me error:', err);
+    console.error('Auth me error:', err instanceof Error ? err.message : 'failed');
     res.status(500).json({ error: 'Unable to load user profile' });
+  }
+});
+
+const changePasswordSchema = z.object({
+  currentSecret: z.string().min(3).max(120),
+  newSecret: z.string().min(4).max(120),
+});
+
+authAndSetupRouter.post('/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const authCtx = req.auth!;
+    const parsed = changePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Current credential and a new PIN/password (min 4 chars) are required' });
+      return;
+    }
+
+    const { currentSecret, newSecret } = parsed.data;
+    if (currentSecret === newSecret) {
+      res.status(400).json({ error: 'New PIN/password must differ from your current one' });
+      return;
+    }
+
+    const [userRow] = await db.select().from(users).where(eq(users.id, authCtx.userId)).limit(1);
+    if (!userRow) {
+      res.status(404).json({ error: 'Account not found' });
+      return;
+    }
+
+    if (userRow.role !== 'EMPLOYEE' && newSecret.length < 6) {
+      res.status(400).json({ error: 'Administrator password must be at least 6 characters' });
+      return;
+    }
+
+    let verified = userRow.passwordHash ? verifySecret(currentSecret, userRow.passwordHash) : false;
+    if (!verified && userRow.employeeId && userRow.companyId) {
+      const [emp] = await db
+        .select({ pinHash: employees.pinHash })
+        .from(employees)
+        .where(and(eq(employees.id, userRow.employeeId), eq(employees.companyId, userRow.companyId)))
+        .limit(1);
+      if (emp?.pinHash) {
+        verified = verifySecret(currentSecret, emp.pinHash);
+      }
+    }
+
+    if (!verified) {
+      await recordAudit({
+        companyId: authCtx.companyId,
+        actorUserId: authCtx.userId,
+        actorName: authCtx.displayName,
+        action: 'PASSWORD_CHANGE_FAILED',
+        entityType: 'user',
+        entityId: authCtx.userId,
+        ipAddress: req.ip,
+      });
+      res.status(401).json({ error: 'Current PIN or password is incorrect' });
+      return;
+    }
+
+    const newHash = hashSecret(newSecret);
+    await db
+      .update(users)
+      .set({ passwordHash: newHash })
+      .where(eq(users.id, userRow.id));
+
+    if (userRow.role === 'EMPLOYEE' && userRow.employeeId && userRow.companyId) {
+      await db
+        .update(employees)
+        .set({ pinHash: newHash, updatedAt: new Date() })
+        .where(and(eq(employees.id, userRow.employeeId), eq(employees.companyId, userRow.companyId)));
+    }
+
+    // Revoke previous sessions then mint a fresh session token so current browser stays signed in
+    await revokeUserSessions(userRow.id);
+    const freshToken = signSessionToken({
+      userId: userRow.id,
+      uid: userRow.uid,
+      companyId: userRow.companyId,
+      role: userRow.role,
+      employeeId: userRow.employeeId,
+    });
+    setSessionCookie(req, res, freshToken);
+
+    await recordAudit({
+      companyId: authCtx.companyId,
+      actorUserId: authCtx.userId,
+      actorName: authCtx.displayName,
+      action: 'PASSWORD_OR_PIN_CHANGED',
+      entityType: 'user',
+      entityId: authCtx.userId,
+      newValues: { role: userRow.role, syncedEmployeePin: userRow.role === 'EMPLOYEE' && Boolean(userRow.employeeId) },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true, token: freshToken });
+  } catch (err) {
+    console.error('Change password error:', err instanceof Error ? err.message : 'failed');
+    res.status(500).json({ error: 'Failed to update password or PIN' });
   }
 });
 
@@ -529,7 +884,11 @@ export async function getActiveShiftForEmployee(companyId: number, employeeId: n
   const targetShiftId = sorted[0]?.shiftId;
 
   const shiftRows = targetShiftId
-    ? await db.select().from(shifts).where(eq(shifts.id, targetShiftId)).limit(1)
+    ? await db
+        .select()
+        .from(shifts)
+        .where(and(eq(shifts.id, targetShiftId), eq(shifts.companyId, companyId)))
+        .limit(1)
     : await db.select().from(shifts).where(eq(shifts.companyId, companyId)).limit(1);
 
   const s = shiftRows[0];
@@ -539,6 +898,7 @@ export async function getActiveShiftForEmployee(companyId: number, employeeId: n
     id: s.id,
     name: s.name,
     nameAr: s.nameAr,
+    shiftType: s.shiftType,
     startTime: s.startTime,
     endTime: s.endTime,
     isOvernight: s.isOvernight,
@@ -558,7 +918,7 @@ const kioskLookupSchema = z.object({
   pin: z.string().min(3).max(20),
 });
 
-authAndSetupRouter.post('/kiosk/lookup', async (req, res) => {
+authAndSetupRouter.post('/kiosk/lookup', kioskIpLimiter, async (req, res) => {
   try {
     const parsed = kioskLookupSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -567,7 +927,14 @@ authAndSetupRouter.post('/kiosk/lookup', async (req, res) => {
     }
 
     const code = parsed.data.employeeCode.trim().toUpperCase();
-    const empRows = await db
+    const throttle = isAuthTargetThrottled(req, 'kiosk', code);
+    if (throttle.throttled) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSec));
+      res.status(429).json({ error: 'Too many failed kiosk attempts. Please try again later.' });
+      return;
+    }
+
+    const empMatches = await db
       .select()
       .from(employees)
       .where(
@@ -575,10 +942,25 @@ authAndSetupRouter.post('/kiosk/lookup', async (req, res) => {
           ? and(eq(employees.companyId, parsed.data.companyId), eq(employees.employeeCode, code))
           : eq(employees.employeeCode, code),
       )
-      .limit(1);
+      .limit(2);
 
-    const emp = empRows[0];
+    if (empMatches.length > 1) {
+      res.status(400).json({ error: 'Company context is required for this Employee ID' });
+      return;
+    }
+
+    const emp = empMatches[0];
     if (!emp || !verifySecret(parsed.data.pin, emp.pinHash)) {
+      recordAuthTargetFailure(req, 'kiosk', code);
+      await recordAudit({
+        companyId: emp?.companyId ?? parsed.data.companyId ?? null,
+        actorUserId: null,
+        actorName: code,
+        action: 'KIOSK_LOOKUP_FAILED',
+        entityType: 'kiosk',
+        entityId: code,
+        ipAddress: req.ip,
+      });
       res.status(401).json({ error: 'Invalid Employee ID or PIN' });
       return;
     }
@@ -587,6 +969,18 @@ authAndSetupRouter.post('/kiosk/lookup', async (req, res) => {
       res.status(403).json({ error: `Employee status is ${emp.status}. Contact HR.` });
       return;
     }
+
+    const [settings] = await db
+      .select({ kioskEnabled: companySettings.kioskEnabled })
+      .from(companySettings)
+      .where(eq(companySettings.companyId, emp.companyId))
+      .limit(1);
+    if (settings && settings.kioskEnabled === false) {
+      res.status(403).json({ error: 'Kiosk terminal is disabled by company policy' });
+      return;
+    }
+
+    clearAuthTargetFailures(req, 'kiosk', code);
 
     const [company] = await db.select().from(companies).where(eq(companies.id, emp.companyId)).limit(1);
     const timeZone = company?.timezone ?? 'Africa/Cairo';
@@ -626,7 +1020,7 @@ authAndSetupRouter.post('/kiosk/lookup', async (req, res) => {
       todayRecord: todayRec ?? null,
     });
   } catch (err) {
-    console.error('Kiosk lookup error:', err);
+    console.error('Kiosk lookup error:', err instanceof Error ? err.message : 'failed');
     res.status(500).json({ error: 'Failed to look up employee' });
   }
 });
@@ -641,194 +1035,243 @@ export async function executeAttendancePunch(params: {
   clientTxId?: string;
   actorUserId?: number | null;
   deviceInfo?: string;
+  flaggedNote?: string;
 }) {
-  const { companyId, employeeId, action, timestamp, syncSource, clientTxId, actorUserId, deviceInfo } = params;
+  const { companyId, employeeId, action, timestamp, syncSource, clientTxId, actorUserId, deviceInfo, flaggedNote } = params;
 
-  if (clientTxId) {
-    const existingEvent = await db
-      .select()
-      .from(attendanceEvents)
-      .where(eq(attendanceEvents.clientTxId, clientTxId))
-      .limit(1);
-    if (existingEvent[0]) {
-      const [existingRec] = existingEvent[0].attendanceRecordId
-        ? await db.select().from(attendanceRecords).where(eq(attendanceRecords.id, existingEvent[0].attendanceRecordId)).limit(1)
-        : [];
-      return { deduplicated: true, record: existingRec ?? null };
+  return await runInDbTransaction(async () => {
+    if (clientTxId) {
+      const existingEvent = await db
+        .select()
+        .from(attendanceEvents)
+        .where(and(eq(attendanceEvents.clientTxId, clientTxId), eq(attendanceEvents.companyId, companyId)))
+        .limit(1);
+      if (existingEvent[0]) {
+        const [existingRec] = existingEvent[0].attendanceRecordId
+          ? await db
+              .select()
+              .from(attendanceRecords)
+              .where(
+                and(
+                  eq(attendanceRecords.id, existingEvent[0].attendanceRecordId),
+                  eq(attendanceRecords.companyId, companyId),
+                ),
+              )
+              .limit(1)
+          : [];
+        return { deduplicated: true, record: existingRec ?? null };
+      }
     }
-  }
 
-  const [company] = await db.select().from(companies).where(eq(companies.id, companyId)).limit(1);
-  const timeZone = company?.timezone ?? 'Africa/Cairo';
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, employeeId), eq(employees.companyId, companyId)))
+      .limit(1);
 
-  const shift = await getActiveShiftForEmployee(companyId, employeeId);
-  const fallbackShift: ShiftRule = shift ?? {
-    id: 0,
-    name: 'Standard Shift',
-    startTime: '09:00',
-    endTime: '17:00',
-    isOvernight: false,
-    breakMinutes: 60,
-    graceMinutes: 15,
-    expectedHours: 7,
-    overtimeEnabled: true,
-    overtimeStartAfterMinutes: 30,
-    applicableDays: [0, 1, 2, 3, 4],
-  };
+    if (!emp || (emp.status !== 'ACTIVE' && emp.status !== 'ON_LEAVE')) {
+      throw new Error('EMPLOYEE_INACTIVE');
+    }
 
-  const workDate = resolveWorkDateForTimestamp(timestamp, fallbackShift, timeZone);
+    const [company] = await db.select().from(companies).where(eq(companies.id, companyId)).limit(1);
+    const timeZone = company?.timezone ?? 'Africa/Cairo';
 
-  // Enforce monthly closing lock
-  const [yStr, mStr] = workDate.split('-');
-  const closings = await db
-    .select()
-    .from(monthlyClosings)
-    .where(
-      and(
-        eq(monthlyClosings.companyId, companyId),
-        eq(monthlyClosings.year, Number(yStr)),
-        eq(monthlyClosings.month, Number(mStr)),
-      ),
-    );
-  const latestClosing = closings.sort((a, b) => b.version - a.version)[0];
-  if (latestClosing?.status === 'CLOSED') {
-    throw new Error('MONTH_CLOSED');
-  }
+    const shift = await getActiveShiftForEmployee(companyId, employeeId);
+    const fallbackShift: ShiftRule = shift ?? {
+      id: 0,
+      name: 'Standard Shift',
+      startTime: '09:00',
+      endTime: '17:00',
+      isOvernight: false,
+      breakMinutes: 60,
+      graceMinutes: 15,
+      expectedHours: 7,
+      overtimeEnabled: true,
+      overtimeStartAfterMinutes: 30,
+      applicableDays: [0, 1, 2, 3, 4],
+    };
 
-  const [existingRec] = await db
-    .select()
-    .from(attendanceRecords)
-    .where(
-      and(
-        eq(attendanceRecords.companyId, companyId),
-        eq(attendanceRecords.employeeId, employeeId),
-        eq(attendanceRecords.workDate, workDate),
-      ),
-    )
-    .limit(1);
+    const workDate = resolveWorkDateForTimestamp(timestamp, fallbackShift, timeZone);
 
-  const perms = await db
-    .select()
-    .from(permissionRequests)
-    .where(
-      and(
-        eq(permissionRequests.companyId, companyId),
-        eq(permissionRequests.employeeId, employeeId),
-        eq(permissionRequests.permissionDate, workDate),
-        eq(permissionRequests.status, 'APPROVED'),
-      ),
-    );
+    // Enforce monthly closing lock
+    const [yStr, mStr] = workDate.split('-');
+    const closings = await db
+      .select()
+      .from(monthlyClosings)
+      .where(
+        and(
+          eq(monthlyClosings.companyId, companyId),
+          eq(monthlyClosings.year, Number(yStr)),
+          eq(monthlyClosings.month, Number(mStr)),
+        ),
+      );
+    const latestClosing = closings.sort((a, b) => b.version - a.version)[0];
+    if (latestClosing?.status === 'CLOSED') {
+      throw new Error('MONTH_CLOSED');
+    }
 
-  if (action === 'CHECK_IN') {
-    if (existingRec?.checkInAt) {
-      throw new Error('DUPLICATE_CHECK_IN');
+    const [existingRec] = await db
+      .select()
+      .from(attendanceRecords)
+      .where(
+        and(
+          eq(attendanceRecords.companyId, companyId),
+          eq(attendanceRecords.employeeId, employeeId),
+          eq(attendanceRecords.workDate, workDate),
+        ),
+      )
+      .limit(1);
+
+    const perms = await db
+      .select()
+      .from(permissionRequests)
+      .where(
+        and(
+          eq(permissionRequests.companyId, companyId),
+          eq(permissionRequests.employeeId, employeeId),
+          eq(permissionRequests.permissionDate, workDate),
+          eq(permissionRequests.status, 'APPROVED'),
+        ),
+      );
+
+    if (action === 'CHECK_IN') {
+      if (existingRec?.checkInAt) {
+        throw new Error('DUPLICATE_CHECK_IN');
+      }
+
+      const metrics = calculateAttendanceMetrics({
+        workDate,
+        checkInAt: timestamp,
+        checkOutAt: null,
+        shift: fallbackShift,
+        timeZone,
+        approvedPermissions: perms,
+      });
+
+      let saved: typeof attendanceRecords.$inferSelect | undefined;
+      try {
+        const inserted = await db
+          .insert(attendanceRecords)
+          .values({
+            companyId,
+            employeeId,
+            workDate,
+            shiftId: shift?.id ?? null,
+            checkInAt: timestamp,
+            status: metrics.status,
+            lateMinutes: metrics.lateMinutes,
+            syncSource,
+            clientTxId: clientTxId ?? null,
+            notes: flaggedNote ?? null,
+          })
+          .returning();
+        saved = inserted[0];
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          throw new Error('DUPLICATE_CHECK_IN');
+        }
+        throw err;
+      }
+
+      await db.insert(attendanceEvents).values({
+        companyId,
+        attendanceRecordId: saved!.id,
+        employeeId,
+        eventType: 'CHECK_IN',
+        eventTime: timestamp,
+        updatedValue: {
+          checkInAt: timestamp.toISOString(),
+          status: metrics.status,
+          lateMinutes: metrics.lateMinutes,
+          ...(flaggedNote ? { flagged: flaggedNote } : {}),
+        },
+        reason: flaggedNote ?? null,
+        actorUserId: actorUserId ?? null,
+        deviceInfo: deviceInfo ?? syncSource,
+        clientTxId: clientTxId ?? null,
+      });
+
+      if (metrics.lateMinutes > 0) {
+        await createNotification({
+          companyId,
+          targetRole: 'HR_MANAGER',
+          title: `Late arrival: ${emp.fullName}`,
+          titleAr: `تأخير حضور: ${emp.fullNameAr || emp.fullName}`,
+          message: `${emp.employeeCode} checked in ${metrics.lateMinutes} minutes after grace period.`,
+          messageAr: `سجل الحضور متأخراً بـ ${metrics.lateMinutes} دقيقة بعد فترة السماح.`,
+          category: 'ATTENDANCE',
+          referenceType: 'attendance',
+          referenceId: saved!.id,
+        });
+      }
+
+      return { deduplicated: false, record: saved! };
+    }
+
+    // CHECK_OUT
+    if (!existingRec || !existingRec.checkInAt) {
+      throw new Error('NO_CHECK_IN');
+    }
+    if (existingRec.checkOutAt) {
+      throw new Error('DUPLICATE_CHECK_OUT');
+    }
+    if (timestamp.getTime() < existingRec.checkInAt.getTime()) {
+      throw new Error('INVALID_CHECKOUT_TIME');
     }
 
     const metrics = calculateAttendanceMetrics({
       workDate,
-      checkInAt: timestamp,
-      checkOutAt: null,
+      checkInAt: existingRec.checkInAt,
+      checkOutAt: timestamp,
       shift: fallbackShift,
       timeZone,
       approvedPermissions: perms,
     });
 
-    const [saved] = await db
-      .insert(attendanceRecords)
-      .values({
-        companyId,
-        employeeId,
-        workDate,
-        shiftId: shift?.id ?? null,
-        checkInAt: timestamp,
+    const combinedNote = flaggedNote
+      ? existingRec.notes
+        ? `${existingRec.notes} | ${flaggedNote}`
+        : flaggedNote
+      : existingRec.notes;
+
+    const [updated] = await db
+      .update(attendanceRecords)
+      .set({
+        checkOutAt: timestamp,
         status: metrics.status,
+        workedMinutes: metrics.workedMinutes,
+        regularMinutes: metrics.regularMinutes,
         lateMinutes: metrics.lateMinutes,
-        syncSource,
-        clientTxId: clientTxId ?? null,
+        earlyLeaveMinutes: metrics.earlyLeaveMinutes,
+        overtimeMinutes: metrics.overtimeMinutes,
+        breakMinutes: metrics.breakMinutes,
+        notes: combinedNote,
+        updatedAt: new Date(),
       })
+      .where(eq(attendanceRecords.id, existingRec.id))
       .returning();
 
     await db.insert(attendanceEvents).values({
       companyId,
-      attendanceRecordId: saved!.id,
+      attendanceRecordId: existingRec.id,
       employeeId,
-      eventType: 'CHECK_IN',
+      eventType: 'CHECK_OUT',
       eventTime: timestamp,
-      updatedValue: { checkInAt: timestamp.toISOString(), status: metrics.status, lateMinutes: metrics.lateMinutes },
+      updatedValue: {
+        checkOutAt: timestamp.toISOString(),
+        workedMinutes: metrics.workedMinutes,
+        overtimeMinutes: metrics.overtimeMinutes,
+        status: metrics.status,
+        ...(flaggedNote ? { flagged: flaggedNote } : {}),
+      },
+      reason: flaggedNote ?? null,
       actorUserId: actorUserId ?? null,
       deviceInfo: deviceInfo ?? syncSource,
       clientTxId: clientTxId ?? null,
     });
 
-    if (metrics.lateMinutes > 0) {
-      const [emp] = await db.select().from(employees).where(eq(employees.id, employeeId)).limit(1);
-      await createNotification({
-        companyId,
-        targetRole: 'HR_MANAGER',
-        title: `Late arrival: ${emp?.fullName ?? 'Employee'}`,
-        titleAr: `تأخير حضور: ${emp?.fullNameAr || emp?.fullName || 'موظف'}`,
-        message: `${emp?.employeeCode ?? ''} checked in ${metrics.lateMinutes} minutes after grace period.`,
-        messageAr: `سجل الحضور متأخراً بـ ${metrics.lateMinutes} دقيقة بعد فترة السماح.`,
-        category: 'ATTENDANCE',
-        referenceType: 'attendance',
-        referenceId: saved!.id,
-      });
-    }
-
-    return { deduplicated: false, record: saved! };
-  }
-
-  // CHECK_OUT
-  if (!existingRec || !existingRec.checkInAt) {
-    throw new Error('NO_CHECK_IN');
-  }
-  if (existingRec.checkOutAt) {
-    throw new Error('DUPLICATE_CHECK_OUT');
-  }
-
-  const metrics = calculateAttendanceMetrics({
-    workDate,
-    checkInAt: existingRec.checkInAt,
-    checkOutAt: timestamp,
-    shift: fallbackShift,
-    timeZone,
-    approvedPermissions: perms,
+    return { deduplicated: false, record: updated! };
   });
-
-  const [updated] = await db
-    .update(attendanceRecords)
-    .set({
-      checkOutAt: timestamp,
-      status: metrics.status,
-      workedMinutes: metrics.workedMinutes,
-      regularMinutes: metrics.regularMinutes,
-      lateMinutes: metrics.lateMinutes,
-      earlyLeaveMinutes: metrics.earlyLeaveMinutes,
-      overtimeMinutes: metrics.overtimeMinutes,
-      breakMinutes: metrics.breakMinutes,
-      updatedAt: new Date(),
-    })
-    .where(eq(attendanceRecords.id, existingRec.id))
-    .returning();
-
-  await db.insert(attendanceEvents).values({
-    companyId,
-    attendanceRecordId: existingRec.id,
-    employeeId,
-    eventType: 'CHECK_OUT',
-    eventTime: timestamp,
-    updatedValue: {
-      checkOutAt: timestamp.toISOString(),
-      workedMinutes: metrics.workedMinutes,
-      overtimeMinutes: metrics.overtimeMinutes,
-      status: metrics.status,
-    },
-    actorUserId: actorUserId ?? null,
-    deviceInfo: deviceInfo ?? syncSource,
-    clientTxId: clientTxId ?? null,
-  });
-
-  return { deduplicated: false, record: updated! };
 }
 
 const kioskPunchSchema = z.object({
@@ -838,9 +1281,13 @@ const kioskPunchSchema = z.object({
   action: z.enum(['CHECK_IN', 'CHECK_OUT']),
   clientTxId: z.string().max(120).optional(),
   timestampIso: z.string().datetime().optional(),
+  isOfflineSync: z.boolean().optional(),
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional(),
+  accuracyMeters: z.number().min(0).max(50000).optional(),
 });
 
-authAndSetupRouter.post('/kiosk/punch', async (req, res) => {
+authAndSetupRouter.post('/kiosk/punch', kioskIpLimiter, async (req, res) => {
   try {
     const parsed = kioskPunchSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -849,7 +1296,14 @@ authAndSetupRouter.post('/kiosk/punch', async (req, res) => {
     }
 
     const code = parsed.data.employeeCode.trim().toUpperCase();
-    const empRows = await db
+    const throttle = isAuthTargetThrottled(req, 'kiosk', code);
+    if (throttle.throttled) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSec));
+      res.status(429).json({ error: 'Too many failed kiosk attempts. Please try again later.' });
+      return;
+    }
+
+    const empMatches = await db
       .select()
       .from(employees)
       .where(
@@ -857,23 +1311,108 @@ authAndSetupRouter.post('/kiosk/punch', async (req, res) => {
           ? and(eq(employees.companyId, parsed.data.companyId), eq(employees.employeeCode, code))
           : eq(employees.employeeCode, code),
       )
-      .limit(1);
+      .limit(2);
 
-    const emp = empRows[0];
+    if (empMatches.length > 1) {
+      res.status(400).json({ error: 'Company context is required for this Employee ID' });
+      return;
+    }
+
+    const emp = empMatches[0];
     if (!emp || !verifySecret(parsed.data.pin, emp.pinHash)) {
+      recordAuthTargetFailure(req, 'kiosk', code);
+      await recordAudit({
+        companyId: emp?.companyId ?? parsed.data.companyId ?? null,
+        actorUserId: null,
+        actorName: code,
+        action: 'KIOSK_PUNCH_AUTH_FAILED',
+        entityType: 'kiosk',
+        entityId: code,
+        ipAddress: req.ip,
+      });
       res.status(401).json({ error: 'Invalid Employee ID or PIN' });
       return;
     }
 
-    const punchTime = parsed.data.timestampIso ? new Date(parsed.data.timestampIso) : new Date();
+    const [settings] = await db
+      .select({ kioskEnabled: companySettings.kioskEnabled })
+      .from(companySettings)
+      .where(eq(companySettings.companyId, emp.companyId))
+      .limit(1);
+    if (settings && settings.kioskEnabled === false) {
+      res.status(403).json({ error: 'Kiosk terminal is disabled by company policy' });
+      return;
+    }
+
+    clearAuthTargetFailures(req, 'kiosk', code);
+
+    // Server timestamp enforcement for live online punches; validated & flagged for explicit offline sync
+    const serverNow = new Date();
+    let punchTime = serverNow;
+    let syncSource: 'KIOSK' | 'OFFLINE_SYNC' = 'KIOSK';
+    let flaggedNote: string | undefined;
+
+    if (parsed.data.isOfflineSync && parsed.data.timestampIso) {
+      const candidate = new Date(parsed.data.timestampIso);
+      const maxFutureMs = 2 * 60 * 1000;
+      const maxPastMs = 365 * 24 * 60 * 60 * 1000;
+      if (
+        Number.isNaN(candidate.getTime()) ||
+        candidate.getTime() - serverNow.getTime() > maxFutureMs ||
+        serverNow.getTime() - candidate.getTime() > maxPastMs
+      ) {
+        res.status(400).json({ error: 'Offline punch timestamp is outside allowable bounds' });
+        return;
+      }
+      punchTime = candidate;
+      syncSource = 'OFFLINE_SYNC';
+      if (Math.abs(serverNow.getTime() - candidate.getTime()) > 15 * 60 * 1000) {
+        flaggedNote = '[OFFLINE_SYNC_FLAGGED] Timestamp differs from server time; review recommended.';
+        await recordAudit({
+          companyId: emp.companyId,
+          actorUserId: null,
+          actorName: emp.employeeCode,
+          action: 'OFFLINE_PUNCH_FLAGGED',
+          entityType: 'attendance_record',
+          entityId: emp.id,
+          newValues: {
+            employeeCode: emp.employeeCode,
+            action: parsed.data.action,
+            claimedTimestamp: candidate.toISOString(),
+            serverTimestamp: serverNow.toISOString(),
+          },
+          ipAddress: req.ip,
+        });
+      }
+    }
+
+    const geofencePolicy = await getGeofencePolicy(emp.companyId);
+    const geo = evaluateGeofence(
+      geofencePolicy,
+      {
+        latitude: parsed.data.latitude ?? null,
+        longitude: parsed.data.longitude ?? null,
+        accuracyMeters: parsed.data.accuracyMeters ?? null,
+      },
+      { isKiosk: true },
+    );
+
+    if (!geo.allowed) {
+      res.status(403).json({ error: geo.errorMessage || 'Outside office geofence' });
+      return;
+    }
+
+    const combinedNote = [flaggedNote, geo.flagNote].filter(Boolean).join(' | ') || undefined;
+
     const result = await executeAttendancePunch({
       companyId: emp.companyId,
       employeeId: emp.id,
       action: parsed.data.action,
       timestamp: punchTime,
-      syncSource: 'KIOSK',
+      syncSource,
       clientTxId: parsed.data.clientTxId,
-      deviceInfo: 'Kiosk Terminal',
+      deviceInfo: syncSource === 'OFFLINE_SYNC' ? 'Kiosk Offline Sync' : 'Kiosk Terminal',
+      flaggedNote: combinedNote,
     });
 
     res.json(result);
@@ -891,11 +1430,19 @@ authAndSetupRouter.post('/kiosk/punch', async (req, res) => {
       res.status(400).json({ error: 'Cannot check out before checking in' });
       return;
     }
+    if (msg === 'INVALID_CHECKOUT_TIME') {
+      res.status(400).json({ error: 'Check-out time cannot be earlier than check-in time' });
+      return;
+    }
+    if (msg === 'EMPLOYEE_INACTIVE') {
+      res.status(403).json({ error: 'Employee account is inactive or suspended' });
+      return;
+    }
     if (msg === 'MONTH_CLOSED') {
       res.status(403).json({ error: 'This attendance month is closed by HR' });
       return;
     }
-    console.error('Kiosk punch error:', err);
+    console.error('Kiosk punch error:', err instanceof Error ? err.message : 'failed');
     res.status(500).json({ error: 'Failed to record attendance' });
   }
 });

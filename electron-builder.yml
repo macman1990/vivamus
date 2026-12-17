@@ -44,6 +44,3 @@ nsis:
   artifactName: Vivamus-Attendance-Setup-${version}-x64.exe
 portable:
   artifactName: Vivamus-Attendance-Portable-${version}-x64.exe
-publish:
-  provider: generic
-  url: https://updates.vivamus.example/attendance

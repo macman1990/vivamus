@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Edit3, Search, X } from 'lucide-react';
+import { AlertTriangle, Edit3, Search, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { discardQueueItem, getOfflineQueue } from '../lib/offlineQueue';
 import { useAppStore } from '../store/useAppStore';
 import { t } from '../lib/i18n';
 import { tr } from '../lib/formatters';
@@ -34,6 +35,7 @@ export function LiveAttendancePage() {
   const dict = t(lang);
   const queryClient = useQueryClient();
 
+  const { setOfflineQueueCount } = useAppStore();
   const [dateFilter, setDateFilter] = useState(() => new Date().toISOString().slice(0, 10));
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -41,10 +43,30 @@ export function LiveAttendancePage() {
   const [editStatus, setEditStatus] = useState('PRESENT');
   const [editReason, setEditReason] = useState('');
   const [editError, setEditError] = useState('');
+  const [failedQueueItems, setFailedQueueItems] = useState(() =>
+    getOfflineQueue().filter((item) => Boolean(item.lastError)),
+  );
 
   const { data, isLoading } = useQuery({
     queryKey: ['attendance-live', dateFilter],
     queryFn: () => apiFetch<{ workDate: string; timezone: string; rows: LiveRow[] }>(`/api/attendance/live?date=${dateFilter}`),
+  });
+
+  const { data: exceptionsData } = useQuery({
+    queryKey: ['attendance-exceptions'],
+    enabled: user?.role === 'SUPER_ADMIN' || user?.role === 'HR_MANAGER' || user?.role === 'SUPERVISOR',
+    queryFn: () =>
+      apiFetch<{
+        exceptions: Array<{
+          id: number;
+          employeeCode: string;
+          employeeName: string;
+          employeeNameAr?: string;
+          workDate: string;
+          exceptionType: string;
+          notes: string | null;
+        }>;
+      }>('/api/attendance/exceptions'),
   });
 
   const correctMutation = useMutation({
@@ -118,6 +140,72 @@ export function LiveAttendancePage() {
           {rows.length} {tr(lang, 'employees', 'موظف')}
         </div>
       </div>
+
+      {failedQueueItems.length > 0 && (
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{tr(lang, `${failedQueueItems.length} Failed Offline Sync Punch(es)`, `${failedQueueItems.length} حركة محلية فشل مزامنتها`)}</span>
+          </div>
+          <div className="space-y-1.5 text-xs">
+            {failedQueueItems.map((item) => (
+              <div key={item.clientTxId} className="flex items-center justify-between gap-2 bg-white/80 dark:bg-slate-900/80 px-3 py-2 rounded-lg">
+                <div>
+                  <span className="font-mono font-semibold">{item.employeeCode || `#${item.employeeId}`}</span>
+                  {' · '}
+                  <span>{item.action}</span>
+                  {' · '}
+                  <span className="text-rose-600 dark:text-rose-400">{item.lastError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const remaining = discardQueueItem(item.clientTxId);
+                    setOfflineQueueCount(remaining.length);
+                    setFailedQueueItems(remaining.filter((q) => Boolean(q.lastError)));
+                  }}
+                  className="p-1 text-slate-400 hover:text-rose-600"
+                  title={tr(lang, 'Discard failed item', 'حذف الحركة الفاشلة')}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(exceptionsData?.exceptions.length ?? 0) > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {tr(
+                lang,
+                `${exceptionsData!.exceptions.length} Attendance Exception(s) Requiring Review (Last 30 Days)`,
+                `${exceptionsData!.exceptions.length} مخالفة/استثناء حضور يتطلب المراجعة (آخر 30 يوماً)`,
+              )}
+            </span>
+          </div>
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+            {exceptionsData!.exceptions.slice(0, 6).map((ex) => (
+              <div key={ex.id} className="px-3 py-2 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-amber-200/70 dark:border-amber-900/40">
+                <div className="font-medium flex items-center justify-between gap-2">
+                  <span className="truncate">{lang === 'ar' ? (ex.employeeNameAr || ex.employeeName) : ex.employeeName}</span>
+                  <span className="font-mono text-[11px] text-slate-500">{ex.workDate}</span>
+                </div>
+                <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5 truncate">
+                  {ex.exceptionType === 'OFFLINE_TIMESTAMP_MISMATCH'
+                    ? tr(lang, 'Offline sync timestamp variance', 'فارق توقيت مزامنة دون إنترنت')
+                    : ex.exceptionType === 'GEOFENCE_WARNING'
+                      ? tr(lang, 'Geofence radius warning', 'تنبيه النطاق الجغرافي')
+                      : tr(lang, 'Missing check-out punch', 'انصراف غير مسجل')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Table */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">

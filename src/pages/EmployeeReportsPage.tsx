@@ -23,7 +23,12 @@ export function EmployeeReportsPage() {
       apiFetch<{ employees: Array<{ id: number; employeeCode: string; fullName: string; fullNameAr?: string | null }> }>('/api/employees'),
   });
 
-  const targetEmp = employeeId || (empData?.employees[0]?.id ? String(empData.employees[0].id) : '');
+  const targetEmp =
+    user?.role === 'EMPLOYEE'
+      ? user.employeeId
+        ? String(user.employeeId)
+        : ''
+      : employeeId || (empData?.employees[0]?.id ? String(empData.employees[0].id) : '');
 
   const { data } = useQuery({
     queryKey: ['employee-monthly-report', year, month, targetEmp],

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { apiFetch, publicFetch } from './lib/api';
+import { getDefaultPageForRole, resolveAuthorizedPage } from './lib/rbac';
 import { useAppStore, type AuthUser, type CompanyInfo, type CompanySettingsInfo } from './store/useAppStore';
 import { clearSyncedFromQueue, getOfflineQueue } from './lib/offlineQueue';
 import { AppShell } from './components/AppShell';
@@ -27,6 +28,7 @@ import { AuditLogsPage } from './pages/AuditLogsPage';
 import { CompanySettingsPage } from './pages/CompanySettingsPage';
 import { SystemSettingsPage } from './pages/SystemSettingsPage';
 import { SelfServicePage } from './pages/SelfServicePage';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -44,6 +46,7 @@ function AppContent() {
     authMode,
     currentPage,
     setProfile,
+    setSessionToken,
     setCurrentPage,
     setTheme,
     setLang,
@@ -56,6 +59,7 @@ function AppContent() {
 
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [googleSsoEnabled, setGoogleSsoEnabled] = useState(false);
 
   // Sync theme & RTL/LTR on mount
   useEffect(() => {
@@ -83,6 +87,7 @@ function AppContent() {
                 action: item.action,
                 clientTxId: item.clientTxId,
                 timestampIso: item.timestampIso,
+                isOfflineSync: true,
               }),
             });
             syncedIds.push(item.clientTxId);
@@ -127,13 +132,10 @@ function AppContent() {
         setNeedsSetup(true);
       } else {
         setNeedsSetup(false);
-        if (me.user.role === 'EMPLOYEE') {
-          setCurrentPage('self-service');
-        } else {
-          setCurrentPage('dashboard');
-        }
+        setCurrentPage(getDefaultPageForRole(me.user.role));
       }
     } catch {
+      queryClient.clear();
       clearAuth();
     }
   }, [setProfile, setCurrentPage, clearAuth]);
@@ -141,12 +143,40 @@ function AppContent() {
   const checkSetupAndAuth = useCallback(async () => {
     setBooting(true);
     try {
-      const status = await publicFetch<{ needsSetup: boolean }>('/api/setup/status');
+      const status = await publicFetch<{ needsSetup: boolean; googleSsoEnabled?: boolean }>('/api/setup/status');
       setNeedsSetup(status.needsSetup);
+      setGoogleSsoEnabled(Boolean(status.googleSsoEnabled));
+
       if (!status.needsSetup) {
         await auth.authStateReady();
-        if (auth.currentUser || (authMode === 'session' && sessionToken)) {
+        if ((status.googleSsoEnabled && auth.currentUser) || (authMode === 'session' && sessionToken)) {
           await loadAuthenticatedProfile();
+        } else {
+          // Attempt HttpOnly cookie session restoration without triggering console noise on 401
+          try {
+            const cookieRes = await fetch('/api/auth/me', {
+              credentials: 'include',
+              headers: { 'X-Requested-With': 'VivamusApp' },
+            });
+            if (cookieRes.ok) {
+              const me = (await cookieRes.json()) as {
+                user: AuthUser;
+                company: CompanyInfo | null;
+                settings: CompanySettingsInfo | null;
+                employee: Record<string, unknown> | null;
+              };
+              setSessionToken(null, 'session');
+              setProfile({
+                user: me.user,
+                company: me.company,
+                settings: me.settings,
+                employee: me.employee,
+              });
+              setCurrentPage(getDefaultPageForRole(me.user.role));
+            }
+          } catch {
+            // Stay unauthenticated
+          }
         }
       }
     } catch (err) {
@@ -154,7 +184,7 @@ function AppContent() {
     } finally {
       setBooting(false);
     }
-  }, [authMode, sessionToken, loadAuthenticatedProfile]);
+  }, [authMode, sessionToken, loadAuthenticatedProfile, setProfile, setSessionToken, setCurrentPage]);
 
   useEffect(() => {
     checkSetupAndAuth();
@@ -162,12 +192,12 @@ function AppContent() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser && !useAppStore.getState().user && !needsSetup) {
+      if (googleSsoEnabled && fbUser && !useAppStore.getState().user && !needsSetup) {
         loadAuthenticatedProfile();
       }
     });
     return () => unsub();
-  }, [loadAuthenticatedProfile, needsSetup]);
+  }, [loadAuthenticatedProfile, needsSetup, googleSsoEnabled]);
 
   if (booting) {
     return (
@@ -191,15 +221,19 @@ function AppContent() {
   if (!user) {
     return (
       <LoginPage
+        googleSsoEnabled={googleSsoEnabled}
         onAuthenticated={async () => {
+          queryClient.clear();
           await loadAuthenticatedProfile();
         }}
       />
     );
   }
 
+  const authorizedPage = resolveAuthorizedPage(user.role, currentPage);
+
   const renderPage = () => {
-    switch (currentPage) {
+    switch (authorizedPage) {
       case 'dashboard':
         return <DashboardPage />;
       case 'live-attendance':
@@ -239,7 +273,7 @@ function AppContent() {
       case 'self-service':
         return <SelfServicePage />;
       default:
-        return <DashboardPage />;
+        return user.role === 'EMPLOYEE' ? <SelfServicePage /> : <DashboardPage />;
     }
   };
 
@@ -250,6 +284,7 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <AppContent />
+      <OfflineIndicator />
     </QueryClientProvider>
   );
 }
